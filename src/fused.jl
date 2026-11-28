@@ -1321,8 +1321,8 @@ const _SP_CTL = _SP_C0
 # requested `psg[g]` (`pivot_sign` in factor-column order) when nonzero, else the sign of d (+ for 0).
 # Returns (pivot, replaced). A pure function of (d, eps, psg[g]): the factorization stays bitwise
 # deterministic. eps = 0 returns a zero pivot as ±0 (the caller fails the front, as before #194);
-# NaN and Inf are not "tiny" and come back unchanged, so the caller's finiteness test fails them
-# (the stock kernel replaces a NaN pivot and accepts an Inf one).
+# NaN and Inf are not "tiny" and come back unchanged; the callers keep them, as CHOLMOD's dbound does,
+# and the inertia counts a NaN as negative (as the stock kernel).
 @inline function _ldl_static_pivot(dk::R, eps::R, psg, g) where {R}
     if abs(dk) < eps || iszero(dk)
         s = @inbounds psg[g]
@@ -1340,7 +1340,7 @@ end
         if ctl[SDS._ST_STATUS] == 0
             g = Int(ctl[_SP_C0]) + j - 1
             dk, rep = _ldl_static_pivot(real(buf[lf + SDS._packed(j, j, f)]), eps, psg, g)
-            if isfinite(dk) && !iszero(dk)   # NaN/Inf must fail like potrf, not "factor"
+            if !iszero(dk)   # a NaN or Inf pivot is kept, as CHOLMOD's (the inertia counts a NaN as negative)
                 if li == 1
                     d[g] = dk
                     piv[g] = Int32(g)
@@ -1440,7 +1440,7 @@ end
         w = Int(front_ncols[v])
         if j <= w && st[1] == Int32(0)
             dk, rep = _ldl_static_pivot(real(sh[SDS._packed(j, j, 64)]), eps, psg, g0 + j)
-            if isfinite(dk) && !iszero(dk)   # NaN/Inf must fail like potrf, not "factor"
+            if !iszero(dk)   # a NaN or Inf pivot is kept, as CHOLMOD's (the inertia counts a NaN as negative)
                 if li == 1
                     d[g0 + j] = dk
                     pivot_kind[g0 + j] = rep ? SDS.PIVOT_KIND_PERTURBED : SDS.PIVOT_KIND_1X1
@@ -1984,7 +1984,7 @@ end
                         # PIV: the wide fronts are factored without interchanges (identity local order)
                         PIV && (gpiv[gj] = gj % eltype(gpiv))
                         dj, rep = _ldl_static_pivot(dj, epsc, psg, gj)
-                        if st[1] == Int32(0) && isfinite(dj) && !iszero(dj)
+                        if st[1] == Int32(0) && !iszero(dj)   # NaN/Inf kept, as CHOLMOD's
                             piv[1] = dj                      # d stays on the diagonal
                             sh[SDS._packed(j, j, 64)] = dj
                             d[gj] = dj
@@ -3346,7 +3346,8 @@ function SDS.getparam(F::FusedSolver{T, INT}, name::AbstractString) where {T, IN
         name == "npivots" &&
             return INT(count(==(SDS.PIVOT_KIND_PERTURBED), view(F.inner.numeric.pivot_kind, 1:size(F, 1))))
         d = view(F.inner.numeric.d, 1:size(F, 1))
-        return (INT(count(>(zero(T)), d)), INT(count(<(zero(T)), d)))
+        # CHOLMOD's count (MadCore's inertia of its D): positive if > 0, zero if 0, else (NaN too) negative
+        return (INT(count(>(zero(T)), d)), INT(count(x -> !(x > zero(T)) && !iszero(x), d)))
     end
     name == "memory_estimates" && return _fused_memory_estimates(F)
     name == "ir_n_steps" && return SDS.getparam(F.inner, name)   # the steps of the last solve, as DirectSolver

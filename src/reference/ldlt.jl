@@ -395,7 +395,7 @@ function _ldlt_front!(F::Matrix{T}, w::Int, prm::_LDLTParams, signof) where {T}
             _swap_front!(F, k, c, w, lp)
             d = prm.herm ? T(real(F[k, k])) : F[k, k]
             kind[k] = PIVOT_KIND_1X1
-            if !(abs(d) >= prm.eps) || iszero(d)      # tiny (or NaN, or exactly zero): perturb
+            if abs(d) < prm.eps || iszero(d)          # tiny or exactly zero: perturb (a NaN pivot is kept, as CHOLMOD's)
                 iszero(d) && (st[STAT_NZERO] += 1)
                 d = _perturbation_sign(d, signof(lp[k]), prm.herm) * prm.eps
                 kind[k] = PIVOT_KIND_PERTURBED
@@ -406,7 +406,7 @@ function _ldlt_front!(F::Matrix{T}, w::Int, prm::_LDLTParams, signof) where {T}
             F[k, k] = d
             dd[k] = d
             if prm.herm
-                real(d) > 0 ? (st[STAT_NPOS] += 1) : real(d) < 0 && (st[STAT_NNEG] += 1)
+                real(d) > 0 ? (st[STAT_NPOS] += 1) : !iszero(real(d)) && (st[STAT_NNEG] += 1)   # NaN too, as CHOLMOD
             end
             for i in (k + 1):f
                 l = F[i, k] / d
