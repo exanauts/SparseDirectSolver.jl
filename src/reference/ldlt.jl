@@ -367,8 +367,10 @@ function _swap_front!(F::AbstractMatrix, p::Int, q::Int, w::Int, lp::Vector{Int}
     return nothing
 end
 
+# requested ±1: that sign; ±2: that sign for an exactly zero pivot only, a nonzero pivot keeps its own; 0: the
+# pivot's own sign (+ for 0)
 function _perturbation_sign(d::T, requested::Int, herm::Bool) where {T}
-    requested != 0 && return T(requested)
+    (requested == 1 || requested == -1 || (requested != 0 && iszero(d))) && return T(sign(requested))
     if herm
         return real(d) < 0 ? -one(T) : one(T)
     end

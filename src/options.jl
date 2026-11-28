@@ -490,7 +490,7 @@ _parse_option(::Val{:user_schur_indices}, value, _) =
 _parse_option(::Val{:ubatch_mask}, value, _) = _parse_int_vector("ubatch_mask", value; allowed = (0, 1))
 
 function _parse_option(::Val{:pivot_sign}, value, _)
-    v = _parse_int_vector("pivot_sign", value; allowed = (-1, 0, 1))
+    v = _parse_int_vector("pivot_sign", value; allowed = (-2, -1, 0, 1, 2))
     return v === nothing ? nothing : convert(Vector{Int8}, v)
 end
 
@@ -592,7 +592,7 @@ Accepted values:
 * `"amalgamation"`: a `NamedTuple` with any of `max_width`, `zero_fraction`, `min_width`;
 * `"user_perm"`, `"user_nd_partition_tree"`: an integer vector (host or device), or `nothing`;
 * `"user_schur_indices"`, `"ubatch_mask"`: a vector of 0/1 flags, or `nothing`;
-* `"pivot_sign"`: a vector with entries in `(-1, 0, 1)`, or `nothing`;
+* `"pivot_sign"`: a vector with entries in `(-2, -1, 0, 1, 2)`, or `nothing`;
 * `"user_host_interrupt"`: a `Threads.Atomic{Bool}`, or `nothing`.
 
 Unknown names raise `ArgumentError`; values of the wrong type or range raise

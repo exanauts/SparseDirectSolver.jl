@@ -88,10 +88,11 @@ Keywords:
   factorization. On the fused pipeline a NaN or infinite pivot fails the
   factorization (`info ≠ 0`); with `:diagonal` only in the fronts wider than
   64, the others follow the stock rule.
-* `pivot_sign = nothing`: `:ldl` only, a vector of `n` entries in `(-1, 0, 1)`,
-  the `"pivot_sign"` a replaced pivot takes (an interior-point method passes
-  `1` for the primal and `-1` for the dual rows; `0` or `nothing`: the sign of
-  the pivot), on both pipelines.
+* `pivot_sign = nothing`: `:ldl` only, a vector of `n` entries in
+  `(-2, -1, 0, 1, 2)`, the `"pivot_sign"` a replaced pivot takes (an
+  interior-point method passes `1` for the primal and `-1` for the dual rows;
+  `±2`: that sign for a pivot that is exactly zero, and its own sign for a
+  nonzero one; `0` or `nothing`: the sign of the pivot), on both pipelines.
 * `ir_n_steps::Union{Nothing, Integer} = nothing`: the `"ir_n_steps"` of the
   solve, on both pipelines: every [`solve!`](@ref) is followed by that many
   steps of plain iterative refinement against the matrix values the caller

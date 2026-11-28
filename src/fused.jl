@@ -1318,15 +1318,18 @@ const _SP_CTL = _SP_C0
 
 # the static pivot of the fused LDLᵀ (#194), the rule of the stock kernel (`_lt_select!`) with
 # `pivot_type = 'N'`: a pivot with |d| < eps, or d == 0, is replaced by sign·eps, where sign is the
-# requested `psg[g]` (`pivot_sign` in factor-column order) when nonzero, else the sign of d (+ for 0).
+# requested `psg[g]` (`pivot_sign` in factor-column order) when ±1, or when ±2 and d == 0, else the sign of d
+# (+ for 0).
 # Returns (pivot, replaced). A pure function of (d, eps, psg[g]): the factorization stays bitwise
 # deterministic. eps = 0 returns a zero pivot as ±0 (the caller fails the front, as before #194);
 # NaN and Inf are not "tiny" and come back unchanged; the callers keep them, as CHOLMOD's dbound does,
 # and the inertia counts a NaN as negative (as the stock kernel).
 @inline function _ldl_static_pivot(dk::R, eps::R, psg, g) where {R}
     if abs(dk) < eps || iszero(dk)
-        s = @inbounds psg[g]
-        return (s != 0 ? R(s) : (dk < zero(R) ? -one(R) : one(R))) * eps, true
+        s = Int(@inbounds psg[g])
+        # ±1: that sign; ±2: that sign for an exactly zero pivot only, a nonzero pivot keeps its own; 0: its own
+        own = abs(s) == 2 ? !iszero(dk) : s == 0
+        return (own ? (dk < zero(R) ? -one(R) : one(R)) : R(sign(s))) * eps, true
     end
     return dk, false
 end
