@@ -65,6 +65,7 @@ include("numeric/storage.jl")
 include("reference/cholesky.jl")
 include("reference/ldlt.jl")
 include("reference/lu.jl")
+include("reference/simplicial.jl")
 
 # numeric phase on the device (PLAN §2.4)
 include("numeric/assembly.jl")
