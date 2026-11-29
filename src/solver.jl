@@ -535,6 +535,26 @@ end
 _device_backend(solver::DirectSolver) =
     solver.backend isa KernelAbstractions.CPU ? nothing : solver.backend
 
+# the values the matching sees: the first batch member's, with `matching_diagonal_shift` added to the stored diagonal
+# (+ for rows with pivot_sign ≥ 0, − for rows with pivot_sign < 0); the factorization never sees the shift
+function _matching_values(solver::DirectSolver)
+    A = solver.A
+    nz = _first_member(A)
+    δ = solver.options.matching_diagonal_shift
+    (iszero(δ) || solver.options.matching_alg == MATCHING_NONE) && return nz
+    v = Array(nz)
+    v isa AbstractMatrix && (v = v[:, 1])
+    v = copy(v)
+    n = A.nrows
+    rp, cv = _host_pattern(solver.host_rowptr, solver.host_colval, n, A.index)
+    ps = solver.options.pivot_sign
+    for r in 1:n, p in rp[r]:(rp[r + 1] - 1)
+        cv[p] == r || continue
+        v[p] += (ps !== nothing && ps[r] < 0 ? -δ : δ)
+    end
+    return v
+end
+
 function _reorder!(solver::DirectSolver{T}) where {T}
     _check_analysis_supported(solver)
     _poll_interrupt(solver.options.user_host_interrupt)
@@ -543,7 +563,8 @@ function _reorder!(solver::DirectSolver{T}) where {T}
     solver.host_rowptr = Array(A.rowptr)
     solver.host_colval = Array(A.colval)
     # matching and scaling (from the values of the first batch member); "G": the analysis runs on (Dr A Dc)[:, q]
-    m = compute_matching(solver.host_rowptr, solver.host_colval, _first_member(A), A.nrows, solver.structure,
+    mvals = _matching_values(solver)
+    m = compute_matching(solver.host_rowptr, solver.host_colval, mvals, A.nrows, solver.structure,
                          solver.options; view = _stored_view(solver), index = A.index)
     solver.host_matching = m
     solver.analysis_colval = m === nothing || m.symmetric ? solver.host_colval :
@@ -561,7 +582,7 @@ function _reorder!(solver::DirectSolver{T}) where {T}
         # 2×2 pivot pairs ("S"/"H") from the cycles of the scaled symmetric matching (issue #67); jobs 1–4 (no
         # scaling; job 1 ignores the values) keep the pairs of the analysis without matching
         pairs = pairs_enabled(solver.structure, solver.options) ?
-                matching_pairs(m, solver.host_rowptr, solver.host_colval, _first_member(A), A.nrows, solver.structure,
+                matching_pairs(m, solver.host_rowptr, solver.host_colval, mvals, A.nrows, solver.structure,
                                solver.options; view = _stored_view(solver), index = A.index) : Tuple{Int, Int}[]
         solver.ordering = compute_ordering(P, solver.options; T, pairs)
         solver.schur = nothing
@@ -640,7 +661,9 @@ function _symbolic!(solver::DirectSolver{T, INT}) where {T, INT}
     solver.symbolic = Sd
     solver.numeric = allocate_numeric(Sd, T, solver.backend; nbatch = solver.nbatch)
     solver.workspace = allocate_solve(Sd, T, solver.backend, nrhs)
-    solver.matching = solver.host_matching === nothing ? nothing : _matching_state(solver, Sh, Sd)
+    # matching_scaling = false: the matching shapes the ordering and the pairs only, the values are factored unscaled
+    solver.matching = solver.host_matching === nothing || !solver.options.matching_scaling ? nothing :
+                      _matching_state(solver, Sh, Sd)
     solver.refinement = nothing
     solver.fsolve = nothing
     # the inverse storage and the solve segment of the fused solve, sized once per analysis (T36)

@@ -90,7 +90,7 @@ const SUBTREE_PARALLELISM = 4096
 # `Options` fields that are analysis tuning knobs, not parameter strings (T07)
 const TUNING_OPTIONS = (:regime_c_width, :regime_c_rows, :subtree_budgets, :subtree_parallelism,
                         :subtree_max_fronts,
-                        :memory_budget)
+                        :memory_budget, :matching_scaling, :matching_diagonal_shift)
 
 """
     Options(; kwargs...)
@@ -194,6 +194,11 @@ mutable struct Options
     subtree_parallelism::Int
     subtree_max_fronts::Int
     memory_budget::Int64
+    # matching knobs (not parameter strings): scale the factored values by the matching (`false`: the matching only
+    # shapes the ordering and the 2×2 pairs), and a shift of the diagonal seen by the matching only (+ for rows with
+    # pivot_sign ≥ 0, − for rows with pivot_sign < 0)
+    matching_scaling::Bool
+    matching_diagonal_shift::Float64
     # user-provided data parameters (inputs of the phases)
     user_perm::Union{Nothing, Vector{Int}}
     user_schur_indices::Union{Nothing, Vector{Int}}
@@ -208,7 +213,7 @@ mutable struct Options
             0, 0, 0.0, PIVOT_AUTO, 0.01, nothing, PIVOT_EPSILON_DEFAULT, -1,
             0, 0, 1, 0, 0, 10, 0, -1, 1, 0, 0, -1, -1, -1,
             IR_PLAIN, nothing, DEFAULT_AMALGAMATION, SCHEDULE_AUTO, PIVOT_PAIRS_DEFAULT, PIVOT_PAIR_TOLERANCE,
-            64, 512, copy(DEFAULT_SUBTREE_BUDGETS), SUBTREE_PARALLELISM, 0, -1,
+            64, 512, copy(DEFAULT_SUBTREE_BUDGETS), SUBTREE_PARALLELISM, 0, -1, true, 0.0,
             nothing, nothing, nothing, nothing, nothing, nothing,
         )
         for (name, value) in kwargs
@@ -509,6 +514,15 @@ _parse_tuning(::Val{:subtree_parallelism}, value) =
     _parse_int("subtree_parallelism", value, 0, typemax(Int), "an integer ≥ 0 (0: no limit)")
 _parse_tuning(::Val{:subtree_max_fronts}, value) =
     _parse_int("subtree_max_fronts", value, 0, typemax(Int), "an integer ≥ 0 (0: no limit)")
+
+function _parse_tuning(::Val{:matching_scaling}, value)
+    value isa Bool || throw(_invalid("matching_scaling", value, "true or false"))
+    return value
+end
+function _parse_tuning(::Val{:matching_diagonal_shift}, value)
+    (value isa Real && isfinite(value) && value >= 0) || throw(_invalid("matching_diagonal_shift", value, "a real ≥ 0"))
+    return Float64(value)
+end
 
 _parse_tuning(::Val{:memory_budget}, value) =
     Int64(_parse_int("memory_budget", value, typemin(Int64), typemax(Int64), "an integer (negative: no limit)"))

@@ -88,6 +88,15 @@ Keywords:
   factorization. On the fused pipeline a NaN or infinite pivot fails the
   factorization (`info ≠ 0`); with `:diagonal` only in the fronts wider than
   64, the others follow the stock rule.
+* `matching_scaling = true`: with `matching`, factor the values scaled by the
+  matching (`D A D`); `false`: the matching shapes the ordering and the 2×2
+  pivot pairs only and the values are factored unscaled, so that
+  `pivot_epsilon` bounds the pivots in the units of `A`.
+* `matching_diagonal_shift = 0`: with `matching`, a shift of the stored diagonal
+  seen by the matching only: `+δ` for the rows with `pivot_sign ≥ 0` (or no
+  `pivot_sign`), `−δ` for the rows with `pivot_sign < 0`; it bounds the
+  matching's scale factors on structurally zero diagonals and never reaches the
+  factorization.
 * `pivot_sign = nothing`: `:ldl` only, a vector of `n` entries in
   `(-2, -1, 0, 1, 2)`, the `"pivot_sign"` a replaced pivot takes (an
   interior-point method passes `1` for the primal and `-1` for the dual rows;
@@ -163,6 +172,7 @@ end
 function _kkt_solver(make; factorization::Symbol = :cholesky, pivoting::Symbol = :none,
                      matching::AbstractString = "none", fused::Union{Nothing, Bool} = nothing,
                      pivot_threshold = nothing, pivot_epsilon = nothing, pivot_sign = nothing,
+                     matching_scaling::Bool = true, matching_diagonal_shift::Real = 0.0,
                      ir_n_steps::Union{Nothing, Integer} = nothing, reordering::AbstractString = "algo4",
                      user_perm = nothing,
                      tuning::Union{Nothing, Fused.SDSTuning} = nothing, deferred_analysis::Bool = false)
@@ -191,6 +201,9 @@ function _kkt_solver(make; factorization::Symbol = :cholesky, pivoting::Symbol =
     matched = d.options.matching_alg != MATCHING_NONE
     matched && !ldl &&
         throw(InvalidValueError("matching = $(repr(matching)) needs factorization = :ldl"))
+    # the matching's scaling of the factored values, and the diagonal shift it alone sees
+    d.options.matching_scaling = matching_scaling
+    d.options.matching_diagonal_shift = _parse_tuning(Val(:matching_diagonal_shift), matching_diagonal_shift)
     backend = d.backend
     # the fused pipeline factors without pivoting or with diagonal pivoting (#167); it has the matching and the static
     # pivot replacement of the stock LDLᵀ (#194), so only Bunch–Kaufman and a backend without forward progress need
