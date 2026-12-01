@@ -2858,13 +2858,11 @@ Phases (`execute!(phase, F, X, B; asynchronous = true)`):
   `"factorization"`): the fused factorization of the current values, then the
   inverses of the diagonal blocks; sets `"info"` (`0`, or the original column
   of the first failed pivot: a non-positive Cholesky pivot, or for `"S"` a
-  zero pivot under `pivot_epsilon = 0`, or a non-finite pivot). A failed
-  factorization does not throw. Unlike the stock kernel, which replaces a NaN
-  pivot and accepts an infinite one, the fused LDLᵀ fails the factorization on
-  both under any `pivot_epsilon`, so a NaN or Inf in the matrix is reported
-  rather than factored (with `pivot_type = 'D'` only in the fronts wider than
-  64: the subtrees and the narrow fronts then run the stock pivot rule, NaN
-  and Inf included). `"S"` factors
+  zero pivot under `pivot_epsilon = 0`). A failed factorization does not
+  throw. As on the stock pipeline and in CHOLMOD, the LDLᵀ keeps a NaN or
+  infinite pivot (`"info"` stays `0`) and the inertia counts a NaN pivot as
+  negative; a NaN propagates through the rest of its front and its ancestors,
+  so it shows as an inertia defect rather than as `info ≠ 0`. `"S"` factors
   its wide fronts in the fused kernel under either `wides` strategy (a front's
   pivots may take both signs), so the in-kernel wide-front limit applies to it
   on every part: a front with more than `1023 · 32` rows below a panel raises
@@ -2903,8 +2901,9 @@ run to run; `deterministic_mode = 1` runs the forward sweep without atomics
 children's buffers in order), and the solution is bitwise reproducible too.
 `getparam`
 returns `"info"`, `"inertia"` (`(npos, nneg)`; `"SPD"`: the positive pivots and
-`0`; `"S"`: the counts of positive and negative entries of `D`, a replaced
-pivot counted with the sign it was given), `"npivots"` (`"S"`: the number of
+`0`; `"S"`: the counts of the entries of `D` that are positive and that are
+neither positive nor zero, NaN included, as CHOLMOD's; a replaced pivot is
+counted with the sign it was given), `"npivots"` (`"S"`: the number of
 replaced pivots, valid when `"info"` is `0`), the analysis data
 `"perm_reorder_row"`, `"perm_reorder_col"`, `"perm_row"`, `"perm_col"`,
 `"lu_nnz"`, `"flops"`, `"nsuperpanels"` of the inner solver, `"ir_n_steps"` (the

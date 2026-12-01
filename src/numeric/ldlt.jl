@@ -397,8 +397,8 @@ end
             x = _fget(F, c, c)
             dk = H ? T(real(x)) : x
             kind = PIVOT_KIND_1X1
-            # tiny or exactly zero: perturb. A NaN pivot is kept (as CHOLMOD's dbound): it counts in neither npos nor
-            # nneg, so the inertia shows it as a zero eigenvalue, the signal of a singular matrix
+            # tiny or exactly zero: perturb. A NaN pivot is kept (as CHOLMOD's dbound) and counted as negative by the
+            # inertia below
             if abs(dk) < ε || iszero(dk)
                 iszero(dk) && (ctl[_LT_STAT + STAT_NZERO] += one(IT))
                 dk = _perturbation_sign(dk, Int(psign[perm[piv[c0 + c - 1]]]), H) * ε
