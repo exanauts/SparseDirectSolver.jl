@@ -49,10 +49,14 @@ element type `T`, probed on first use with small try/catch calls and cached
 per `(backend, T)`. A probe counts as available only if it neither throws nor
 returns a wrong result.
 """
+# The probe runs once per backend and element type, behind an inference barrier: inferred from a caller, it
+# would tie the caller's compiled code to every backend's kernels, among them those of KernelAbstractions' CPU
+# backend, whose threading (an opaque closure in ThreadTeams) Julia cannot verify when loading a package image.
+# A caller tied to that code is dropped from the image and compiled again on first use.
 function capabilities(backend, ::Type{T}) where {T}
     key = (backend, T)
     lock(_CAPABILITIES_LOCK) do
-        get!(() -> _probe_capabilities(backend, T), _CAPABILITIES, key)
+        get!(() -> Base.inferencebarrier(_probe_capabilities)(backend, T), _CAPABILITIES, key)
     end
 end
 

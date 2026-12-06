@@ -233,7 +233,9 @@ function _kkt_solver(make; factorization::Symbol = :cholesky, pivoting::Symbol =
     INT = eltype(d.A.rowptr)
     S = auto ? Union{typeof(inner), typeof(d)} : typeof(inner)
     K = KKTSolver{T, INT, S, typeof(x)}(inner, x, b, 0, false, factorization, pivoting, auto, stock_options)
-    deferred_analysis || _first_factorization!(K)
+    # behind an inference barrier: a caller that reaches this constructor with abstract argument types would
+    # otherwise infer the analysis for an abstract KKTSolver (see `capabilities` for why that matters)
+    deferred_analysis || Base.inferencebarrier(_first_factorization!)(K)
     return K
 end
 
