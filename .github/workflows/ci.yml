@@ -10,7 +10,7 @@ on:
         required: true
         default: 'mi210-tune'
         type: choice
-        options: ['mi210-tune', 'mi210-tune2', 'mi210-solve', 'mi210-probe', 'mi210-prof', 'mi210-fence', 'intel', 'intel-tune', 'intel-fence']
+        options: ['mi210-tune', 'mi210-tune2', 'mi210-tune4', 'mi210-solve', 'mi210-probe', 'mi210-prof', 'mi210-fence', 'intel', 'intel-tune', 'intel-fence']
 
 jobs:
   mi210-bench:
@@ -32,9 +32,9 @@ jobs:
       - name: Instantiate
         run: julia --project=bench/mi210 -e 'using Pkg; Pkg.instantiate(); Pkg.status()'
       - name: SDSTuning sweep (case78484, fused)
-        run: julia --project=bench/mi210 bench/mi210/${{ inputs.job == 'mi210-tune2' && 'tune2' || 'tune' }}.jl 2>&1 | tee bench/mi210/results.log; exit ${PIPESTATUS[0]}
+        run: julia --project=bench/mi210 bench/mi210/${{ inputs.job == 'mi210-tune2' && 'tune2' || (inputs.job == 'mi210-tune4' && 'tune4' || 'tune') }}.jl 2>&1 | tee bench/mi210/results.log; exit ${PIPESTATUS[0]}
         shell: bash
-        if: inputs.job == 'mi210-tune' || inputs.job == 'mi210-tune2'
+        if: inputs.job == 'mi210-tune' || inputs.job == 'mi210-tune2' || inputs.job == 'mi210-tune4'
       - name: Fence-scope experiment (ISA, hop latency, case78484 with an agent-scope device_fence)
         if: inputs.job == 'mi210-fence'
         run: julia --project=bench/mi210 bench/mi210/fence.jl 2>&1 | tee bench/mi210/results.log; exit ${PIPESTATUS[0]}
@@ -66,6 +66,7 @@ jobs:
             bench/mi210/tune.csv
             bench/mi210/tune2.csv
             bench/mi210/tune3.csv
+            bench/mi210/tune4.csv
             bench/mi210/probe.txt
             bench/mi210/prof_summary.txt
             bench/mi210/fence.txt
