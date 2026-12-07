@@ -69,8 +69,8 @@ jobs:
         if: inputs.job == 'intel-tune'
         env:
           GPU: intel
-          ACOPF: bench/intel/acopf.jl
-          TUNE_OUT: bench/intel
+          ACOPF: ${{ github.workspace }}/bench/intel/acopf.jl
+          TUNE_OUT: ${{ github.workspace }}/bench/intel
         run: |
           julia --project=bench/intel bench/mi210/tune.jl 2>&1 | tee bench/intel/results.log; rc=${PIPESTATUS[0]}
           julia --project=bench/intel bench/mi210/tune2.jl 2>&1 | tee -a bench/intel/results.log; exit $(( rc || PIPESTATUS[0] ))
