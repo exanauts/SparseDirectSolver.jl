@@ -69,38 +69,58 @@ The `SymmetricPattern` arrays (1-based, sorted, deduplicated, no diagonal)
 of the stored entries, built on `backend`. `rowptr`/`colval` are host or
 device vectors with base `index`.
 """
+# a key equal to its predecessor (a duplicate, from a 'F' view or a repeated stored entry) becomes a dropped key
+@kernel function _pattern_dups_kernel!(dup, @Const(keys))
+    i = @index(Global)
+    @inbounds dup[i] = i > 1 && keys[i] == keys[i - 1]
+end
+
+@kernel function _pattern_drop_kernel!(keys, @Const(dup))
+    i = @index(Global)
+    @inbounds dup[i] && (keys[i] = typemax(UInt64))
+end
+
+# the rows (low halves) of the first `nvalid` sorted keys, and the first position of every column (high half)
+@kernel function _pattern_split_kernel!(rowval, colfirst, @Const(keys))
+    i = @index(Global)
+    @inbounds begin
+        k = keys[i]
+        rowval[i] = Int32(k & 0xffffffff)
+        j = Int(k >> 32)
+        (i == 1 || (keys[i - 1] >> 32) != (k >> 32)) && (colfirst[j] = Int32(i))
+    end
+end
+
 function device_symmetric_pattern(backend, rowptr, colval, n::Integer, view, index)
     m = length(colval)
     base = _index_base(index) == INDEX_ONE ? Int32(1) : Int32(0)
     upper = _matrix_view(view) == VIEW_UPPER
-    hrp = Array(rowptr)
-    hcv = Array(colval)
-    _host_pattern(hrp, hcv, n, index)   # validation only: same errors as the host route
+    hrp = rowptr isa Array ? rowptr : Array(rowptr)
+    hcv = colval isa Array ? colval : Array(colval)
+    _check_pattern_arrays(hrp, hcv, n, index)   # validation only: same errors as the host route
     I = m + 1 <= typemax(Int32) && n + 1 <= typemax(Int32) ? Int32 : Int64
     drp = _device_vec(backend, I, hrp)
     dcv = _device_vec(backend, I, hcv)
     keys = KernelAbstractions.allocate(backend, UInt64, 2m)
     n > 0 && _pattern_keys_kernel!(backend)(keys, drp, dcv, base, upper; ndrange = Int(n))
-    KernelAbstractions.synchronize(backend)
-    isempty(keys) || sort!(keys)   # empty: device sorts reject length 0
-    hk = Array(keys)
-    nvalid = searchsortedfirst(hk, typemax(UInt64)) - 1
-    colptr = zeros(Int, n + 1)
-    rowval = Vector{Int}(undef, nvalid)
-    colptr[1] = 1
-    nv = 0
-    prev = typemax(UInt64)
-    @inbounds for i in 1:nvalid
-        k = hk[i]
-        k == prev && continue                          # duplicate of a 'F' view
-        prev = k
-        nv += 1
-        rowval[nv] = Int(k & 0xffffffff)
-        colptr[Int(k >> 32) + 1] += 1
+    if !isempty(keys)                 # empty: device sorts reject length 0
+        sort!(keys)
+        dup = KernelAbstractions.allocate(backend, Bool, 2m)
+        _pattern_dups_kernel!(backend)(dup, keys; ndrange = 2m)
+        _pattern_drop_kernel!(backend)(keys, dup; ndrange = 2m)
+        sort!(keys)                   # the dropped keys last
     end
-    resize!(rowval, nv)
-    for j in 1:n
-        colptr[j + 1] += colptr[j]
+    nvalid = isempty(keys) ? 0 : count(!=(typemax(UInt64)), keys)
+    colptr = Vector{Int}(undef, n + 1)
+    colptr[n + 1] = nvalid + 1
+    nvalid == 0 && (fill!(colptr, 1); return colptr, Int[])
+    drow = KernelAbstractions.allocate(backend, Int32, nvalid)
+    dfirst = KernelAbstractions.zeros(backend, Int32, n)
+    _pattern_split_kernel!(backend)(drow, dfirst, keys; ndrange = nvalid)
+    rowval = Vector{Int}(Array(drow))
+    hfirst = Array(dfirst)
+    @inbounds for j in n:-1:1        # an empty column starts where the next one does
+        colptr[j] = hfirst[j] == 0 ? colptr[j + 1] : Int(hfirst[j])
     end
     return colptr, rowval
 end
