@@ -78,9 +78,10 @@ for k in 1:2
     rec("n_factorize", NFACT[]); rec("n_solve", NSOLVE[]); rec("ir_counter", c.ir)
     rec("ms_per_factorize", round(c.factorization_time / NFACT[] * 1e3; digits = 3))
     rec("ms_per_triangular_solve", round(c.triangular_solve_time / NSOLVE[] * 1e3; digits = 3))
-    K = s.kkt.linear_solver.inner          # SDS.KKTSolver
-    F = K.inner                            # FusedSolver (or DirectSolver on the stock path)
-    d = hasproperty(F, :ordering) ? F : F.inner
+    d = s.kkt.linear_solver                # SDSState -> KKTSolver -> FusedSolver -> DirectSolver
+    while !hasproperty(d, :ordering)
+        d = d.inner
+    end
     st = d.ordering.stats
     for f in propertynames(st)
         v = getproperty(st, f)
