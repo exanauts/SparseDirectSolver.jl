@@ -3080,8 +3080,8 @@ function _clear_plans!(F::FusedSolver)
     return F
 end
 
-# the symbolic part of the analysis: inner symbolic phase, one stock factorization and
-# solve (the solve workspace), then the three fused plans. Returns true; when the fused solve has
+# the symbolic part of the analysis: inner symbolic phase (it allocates the numeric storage and the solve
+# workspace), then the three fused plans. Returns true; when the fused solve has
 # no plan entry to start from (`fused_solve_feasible`, decided right after the inner symbolic
 # phase) it raises NotSupportedError, or with `strict = false` returns false with `F` left at
 # STAGE_REORDERED and its inner DirectSolver analyzed (`KKTSolver`'s fallback to the stock pipeline)
@@ -3092,11 +3092,6 @@ function _fused_symbolic!(F::FusedSolver{T}; strict::Bool = true) where {T}
         strict && throw(_no_narrow_entry_error())
         return false
     end
-    n = size(s, 1)
-    x = KA.zeros(s.backend, T, n)
-    b = KA.zeros(s.backend, T, n)
-    SDS.execute!("factorization", s, x, b; asynchronous = false)
-    SDS.execute!("solve", s, x, b; asynchronous = false)   # allocates the solve workspace
     t = F.tuning
     merged = t.wides === :merged
     # LDL wide fronts are always factored in-kernel (the no-pivot LDLᵀ of the fused
@@ -3117,8 +3112,7 @@ function _fused_symbolic!(F::FusedSolver{T}; strict::Bool = true) where {T}
     # sweep over the whole tree; with pivoting the sweeps apply the pivot order of the factor
     fs = fused_solve_plan(s; workgroup = t.solve_workgroup, graph = _graph_solve_ok(F))
     set_pivoted!(fs, pivot)
-    # the refinement workspace (residual map, residual, copy of the right-hand side) when the solve refines; the
-    # stock solve above has allocated it then, `_refinement!` only returns it
+    # the refinement workspace (residual map, residual, copy of the right-hand side) when the solve refines
     s.options.ir_n_steps > 0 && SDS._refinement!(s, 1)
     s.ir_steps = -1                               # "ir_n_steps": the configured value until the first solve
     F.nzval = SDS._factor_values(s)
