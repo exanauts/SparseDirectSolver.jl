@@ -10,7 +10,7 @@ on:
         required: true
         default: 'mi210-tune'
         type: choice
-        options: ['mi210-tune', 'mi210-tune2', 'mi210-solve', 'mi210-probe', 'intel', 'intel-tune']
+        options: ['mi210-tune', 'mi210-tune2', 'mi210-solve', 'mi210-probe', 'mi210-prof', 'intel', 'intel-tune']
 
 jobs:
   mi210-bench:
@@ -35,6 +35,15 @@ jobs:
         run: julia --project=bench/mi210 bench/mi210/${{ inputs.job == 'mi210-tune2' && 'tune2' || 'tune' }}.jl 2>&1 | tee bench/mi210/results.log; exit ${PIPESTATUS[0]}
         shell: bash
         if: inputs.job == 'mi210-tune' || inputs.job == 'mi210-tune2'
+      - name: Kernel trace (rocprofv3, case78484 fused, system ROCm)
+        if: inputs.job == 'mi210-prof'
+        run: |
+          which rocprofv3 && ls -d /opt/rocm* || { echo "no rocprofv3 on this runner"; exit 1; }
+          cp bench/mi210/LocalPreferences.system-rocm.toml bench/mi210/LocalPreferences.toml
+          julia --project=bench/mi210 -e 'using AMDGPU; AMDGPU.versioninfo()'
+          rocprofv3 --kernel-trace --output-format csv -d bench/mi210/prof -o trace -- julia --project=bench/mi210 bench/mi210/prof.jl 2>&1 | tee bench/mi210/results.log
+          f=$(find bench/mi210/prof -name '*kernel_trace.csv' | head -1); test -n "$f" && python3 bench/mi210/prof_agg.py "$f" | tee bench/mi210/prof_summary.txt
+        shell: bash
       - name: Critical-path probe (case78484, fused; hop latency)
         if: inputs.job == 'mi210-probe'
         run: julia --project=bench/mi210 bench/mi210/probe.jl 2>&1 | tee bench/mi210/results.log; exit ${PIPESTATUS[0]}
@@ -53,6 +62,7 @@ jobs:
             bench/mi210/tune2.csv
             bench/mi210/tune3.csv
             bench/mi210/probe.txt
+            bench/mi210/prof_summary.txt
 
   intel-bench:
     if: startsWith(inputs.job, 'intel')
