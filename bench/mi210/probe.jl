@@ -88,8 +88,11 @@ for k in 1:2
         v isa Number && rec("sds_$(f)", v)
     end
     # (4) SDS alone on the final KKT matrix: 20 refactorizations and 20 solves, medians
-    M = s.kkt.linear_solver; K = M.inner
-    F = K.inner
+    M = s.kkt.linear_solver
+    while !(M.inner isa SparseDirectSolver.KKTSolver)   # wrappers -> SDSState
+        M = M.inner
+    end
+    K = M.inner; F = K.inner
     rec("sds_pipeline", nameof(typeof(F)))
     hasproperty(F, :ldl) && rec("sds_ldl", F.ldl)
     tf = Float64[]; for _ in 1:20; push!(tf, @elapsed (SparseDirectSolver.factorize!(K); KA.synchronize(BACKEND))); end
