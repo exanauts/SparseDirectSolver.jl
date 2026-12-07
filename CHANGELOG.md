@@ -5,6 +5,16 @@ All notable changes to SparseDirectSolver.jl are listed here. The format follows
 [Semantic Versioning](https://semver.org/). Task ids (`TNN`) refer to `TASKS.md`,
 whose Report blocks hold the details and the measurements.
 
+## [Unreleased]
+
+### Fixed
+
+- AMDGPU: the fused kernels' `device_fence` is now an agent-scope fence instead of the
+  system-scope `Threads.atomic_fence()` fallback, as on CUDA (#154). On gfx90a and later the
+  system-scope fence wrote back and invalidated L2 at every dependency hand-off: on an MI210,
+  pglib case78484 (MadNLP, fused SDS) goes from 31-43 s to 18.4 s, the solve from 13-18 s to
+  5.0 s; a Radeon VII (gfx906), where both scopes compile alike, is unchanged.
+
 ## [0.4.1] - 2026-11-17
 
 ### Added
