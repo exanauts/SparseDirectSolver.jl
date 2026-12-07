@@ -66,9 +66,14 @@ struct Ordering
     # factor pattern, as `evaluate_ordering` computed them — `supernode_partition`
     # reuses them instead of recomputing (same pattern, same permutation)
     etree_hint::Union{Nothing, Tuple{Vector{Int}, Vector{Int}, Vector{Int}}}
+    # the (amalgamation limits, supernode `ColumnPartition`) the evaluation built for the schedule depth —
+    # `supernode_partition` reuses the partition when its amalgamation limits are the same
+    partition_hint::Union{Nothing, Tuple{Any, Any}}
 end
 
-Ordering(perm, iperm, alg_used, stats, pairs) = Ordering(perm, iperm, alg_used, stats, pairs, nothing)
+Ordering(perm, iperm, alg_used, stats, pairs) = Ordering(perm, iperm, alg_used, stats, pairs, nothing, nothing)
+Ordering(perm, iperm, alg_used, stats, pairs, etree_hint) =
+    Ordering(perm, iperm, alg_used, stats, pairs, etree_hint, nothing)
 
 Base.show(io::IO, o::Ordering) =
     print(io, "Ordering($(o.alg_used), n = $(length(o.perm)), nnz_L = $(o.stats.nnz_L), ",
@@ -142,10 +147,16 @@ Schur complement mode).
 """
 function schedule_depth(parent::AbstractVector{<:Integer}, post::AbstractVector{<:Integer},
                         counts::AbstractVector{<:Integer}, amalgamation = DEFAULT_AMALGAMATION)
-    cp = fundamental_supernodes(parent, post, counts)
-    amalgamation === nothing || (cp = amalgamate(cp, parent, counts, amalgamation))
+    cp = _schedule_partition(parent, post, counts, amalgamation)
     _, sdepth = tree_levels(cp.snparent)
     return sdepth, nsupernodes(cp)
+end
+
+# the supernode partition whose tree `schedule_depth` measures (the one `supernode_partition` builds)
+function _schedule_partition(parent, post, counts, amalgamation)
+    cp = fundamental_supernodes(parent, post, counts)
+    amalgamation === nothing || (cp = amalgamate(cp, parent, counts, amalgamation))
+    return cp
 end
 
 # the amalgamation limits of the analysis (`nothing` without amalgamation)
@@ -172,11 +183,13 @@ function evaluate_ordering(P::SymmetricPattern, perm::AbstractVector{<:Integer};
     post = postorder(parent)
     counts = colcounts(P, perm, parent, post)
     _, nlevels = tree_levels(parent)
-    sdepth, nsn = schedule_depth(parent, post, counts, amalgamation)
+    cp = _schedule_partition(parent, post, counts, amalgamation)
+    _, sdepth = tree_levels(cp.snparent)
+    nsn = nsupernodes(cp)
     rflops = cholesky_flops(counts)
     return (nnz_L = nnz_L(counts), flops = rflops * _flop_factor(T), nlevels = nlevels, sdepth = sdepth,
             nsupernodes = nsn, cost = ordering_cost(rflops, sdepth, level_flops),
-            parent = parent, post = post, counts = counts)
+            parent = parent, post = post, counts = counts, partition = (amalgamation, cp))
 end
 
 function _validate_user_perm(v::AbstractVector{<:Integer}, n::Integer)
@@ -195,11 +208,153 @@ function _cliquetrees_perm(P::SymmetricPattern, alg)
     return Vector{Int}(order)
 end
 
+# a 64-bit mix of a vertex index, summed over a neighborhood for an order-independent key
+@inline _twin_mix(i::Integer) = (x = UInt64(i); (x * 0x9e3779b97f4a7c15) ⊻ (x >> 29))
+
+# whether `u` and `v` are adjacent and have the same closed neighborhood, `N(u) ∪ {u} == N(v) ∪ {v}`
+function _closed_twins(P::SymmetricPattern, u::Int, v::Int)
+    a, b = neighbors(P, u), neighbors(P, v)
+    d = length(a)
+    d == length(b) || return false
+    ia = ib = 1
+    adjacent = false
+    while ia <= d || ib <= d
+        x = ia <= d ? a[ia] : typemax(Int)
+        y = ib <= d ? b[ib] : typemax(Int)
+        if x == v
+            ia += 1
+            adjacent = true
+        elseif y == u
+            ib += 1
+        elseif x == y
+            ia += 1
+            ib += 1
+        else
+            return false
+        end
+    end
+    return adjacent
+end
+
+"""
+    twin_classes(P::SymmetricPattern) -> (class::Vector{Int}, nclasses::Int)
+
+The classes of indistinguishable vertices of `P` (closed twins: adjacent
+vertices with `N(u) ∪ {u} == N(v) ∪ {v}`, Ashcraft 1995): `class[v]` in
+`1:nclasses`, numbered in increasing order of their smallest vertex.
+Indistinguishable vertices can be eliminated together without changing the
+fill, so nested dissection orders the quotient graph with the class sizes as
+vertex weights ([`twin_quotient`](@ref)). METIS compresses its input the same
+way, but only when that removes at least 15% of the vertices.
+"""
+function twin_classes(P::SymmetricPattern)
+    n = P.n
+    key = Vector{UInt64}(undef, n)
+    for j in 1:n
+        h = _twin_mix(j)
+        for i in neighbors(P, j)
+            h += _twin_mix(i)
+        end
+        key[j] = h
+    end
+    ord = sortperm(key)
+    class = zeros(Int, n)
+    k = 1
+    while k <= n                                  # a run of equal keys holds every class it meets
+        l = k
+        while l < n && key[ord[l + 1]] == key[ord[k]]
+            l += 1
+        end
+        for q in k:l
+            u = ord[q]
+            class[u] == 0 || continue
+            class[u] = u                          # provisional label: a member
+            for r in (q + 1):l
+                v = ord[r]
+                class[v] == 0 && _closed_twins(P, u, v) && (class[v] = u)
+            end
+        end
+        k = l + 1
+    end
+    id = zeros(Int, n)                            # renumber by the smallest member
+    nc = 0
+    for v in 1:n
+        c = class[v]
+        id[c] == 0 && (nc += 1; id[c] = nc)
+        class[v] = id[c]
+    end
+    return class, nc
+end
+
+"""
+    twin_quotient(P::SymmetricPattern, class, nc) -> (Q::SymmetricPattern, weights::Vector{Int})
+
+The quotient of `P` by the classes `class` of [`twin_classes`](@ref): vertex
+`c` of `Q` is class `c`, adjacent to the classes of the neighbors of its
+members, and `weights[c]` is the number of members.
+"""
+function twin_quotient(P::SymmetricPattern, class::AbstractVector{<:Integer}, nc::Integer)
+    weights = zeros(Int, nc)
+    member = zeros(Int, nc)                       # one member per class: all have the same neighbors
+    for v in P.n:-1:1
+        c = class[v]
+        weights[c] += 1
+        member[c] = v
+    end
+    mark = zeros(Int, nc)
+    colptr = Vector{Int}(undef, nc + 1)
+    colptr[1] = 1
+    for c in 1:nc
+        mark[c] = c
+        cnt = 0
+        for i in neighbors(P, member[c])
+            d = class[i]
+            mark[d] == c || (mark[d] = c; cnt += 1)
+        end
+        colptr[c + 1] = colptr[c] + cnt
+    end
+    rowval = Vector{Int}(undef, colptr[nc + 1] - 1)
+    fill!(mark, 0)
+    for c in 1:nc
+        mark[c] = c
+        p = colptr[c]
+        for i in neighbors(P, member[c])
+            d = class[i]
+            mark[d] == c || (mark[d] = c; rowval[p] = d; p += 1)
+        end
+        sort!(view(rowval, colptr[c]:(colptr[c + 1] - 1)))
+    end
+    return SymmetricPattern(nc, colptr, rowval), weights
+end
+
+# nested dissection of `P`, on the quotient by its indistinguishable vertices when it has any; the members of a
+# class are consecutive in the result, in increasing order
+function _nd_perm(P::SymmetricPattern, alg)
+    P.n == 0 && return Int[]
+    class, nc = twin_classes(P)
+    nc == P.n && return _cliquetrees_perm(P, alg)
+    Q, weights = twin_quotient(P, class, nc)
+    order, _ = CliqueTrees.permutation(weights, SparseMatrixCSC(Q), alg)
+    pos = invperm(order)                          # position of every class in the quotient order
+    start = zeros(Int, nc + 1)
+    for v in 1:P.n
+        start[pos[class[v]] + 1] += 1
+    end
+    cumsum!(start, start)
+    perm = Vector{Int}(undef, P.n)
+    for v in 1:P.n
+        k = pos[class[v]]
+        start[k] += 1
+        perm[start[k]] = v
+    end
+    return perm
+end
+
 function _ordering_perm(P::SymmetricPattern, alg::Symbol, opts::Options)
     alg === :natural && return collect(1:P.n)
     alg === :amd && return _cliquetrees_perm(P, CliqueTrees.AMD())
     alg === :mmd && return _cliquetrees_perm(P, CliqueTrees.MMD())
-    alg === :nd && return _cliquetrees_perm(P, _nd_algorithm(opts))
+    alg === :nd && return _nd_perm(P, _nd_algorithm(opts))
     throw(InvalidValueError("unknown ordering algorithm $(repr(alg)); expected :natural, :amd, :mmd, :nd or :auto"))
 end
 
@@ -301,6 +456,7 @@ function compute_ordering(P::SymmetricPattern, opts::Options; T::Type = Float64,
     end
     evaluated = OrderingCandidate[]
     hints = Tuple{Vector{Int}, Vector{Int}, Vector{Int}}[]
+    partitions = Tuple{Any, Any}[]
     best = 0
     best_zeros = 0                                 # structurally zero pivots the pair search left in `best`
     Q = search ? nothing : pair_pattern(P, perms[1][3])   # the fixed pairs are shared by all algorithms
@@ -309,6 +465,7 @@ function compute_ordering(P::SymmetricPattern, opts::Options; T::Type = Float64,
         push!(evaluated, (alg = a, nnz_L = e.nnz_L, flops = e.flops, nlevels = e.nlevels, sdepth = e.sdepth,
                           nsupernodes = e.nsupernodes, cost = e.cost))
         push!(hints, (e.parent, e.post, e.counts))
+        push!(partitions, e.partition)
         zeros_left = search && length(perms) > 1 ? length(structural_zero_pivots(candidates, P, perm, prs)) : 0
         if best == 0 || zeros_left < best_zeros || (zeros_left == best_zeros && e.cost < evaluated[best].cost)
             best, best_zeros = k, zeros_left
@@ -322,7 +479,7 @@ function compute_ordering(P::SymmetricPattern, opts::Options; T::Type = Float64,
     # the winner's evaluation ran etree/postorder/colcounts on pair_pattern(P,
     # used_pairs), which is the factor pattern the symbolic phase partitions:
     # carry the triple so supernode_partition does not recompute it
-    return Ordering(perm, invperm(perm), alg_used, stats, used_pairs, hints[best])
+    return Ordering(perm, invperm(perm), alg_used, stats, used_pairs, hints[best], partitions[best])
 end
 
 # ---------------------------------------------------------------------------
