@@ -2,10 +2,10 @@
 # Starts from SDS's AMD default (gfx906-measured: merged wides, budget 8192, workgroup 256, spin_cap 16,
 # solve_workgroup 64) and varies one grid of knobs. Each config runs twice (the first compiles kernels for its
 # workgroup sizes); one CSV row per run is appended and flushed to tune.csv as it finishes.
-include(joinpath(@__DIR__, "acopf.jl"))
+include(get(ENV, "ACOPF", joinpath(@__DIR__, "acopf.jl")))   # bench/intel/acopf.jl with GPU=intel
 using SparseDirectSolver: SDSTuning
 const CASE = "pglib_opf_case78484_epigrids"
-const OUT = joinpath(@__DIR__, "tune.csv")
+const OUT = joinpath(get(ENV, "TUNE_OUT", @__DIR__), "tune.csv")
 base = (wides = :merged, subtree_budgets = [8192], workgroup = 256, spin_cap = 16, solve_workgroup = 64)
 configs = NamedTuple[]
 for wg in (256, 128), sc in (16, 128), swg in (64, 128, 256)

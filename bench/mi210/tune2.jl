@@ -2,10 +2,10 @@
 # Base: SDS's AMD default with workgroup = 128 (the first sweep's factorization winner). Varies the subtree
 # budget, then, at budget 16384, subtree parallelism, amalgamation width and the ordering's nd_nseps, one at a
 # time. Each config runs twice (the first compiles); one CSV row per run is appended and flushed to tune2.csv.
-include(joinpath(@__DIR__, "acopf.jl"))
+include(get(ENV, "ACOPF", joinpath(@__DIR__, "acopf.jl")))   # bench/intel/acopf.jl with GPU=intel
 using SparseDirectSolver: SDSTuning
 const CASE = "pglib_opf_case78484_epigrids"
-const OUT = joinpath(@__DIR__, "tune2.csv")
+const OUT = joinpath(get(ENV, "TUNE_OUT", @__DIR__), "tune2.csv")
 amal(w) = (max_width = w, zero_fraction = 0.25, min_width = 8)
 base = (wides = :merged, subtree_budgets = [8192], workgroup = 128, spin_cap = 16, solve_workgroup = 64,
         subtree_parallelism = 16384, amalgamation = amal(48), nd_nseps = 1)
