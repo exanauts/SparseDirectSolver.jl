@@ -1,0 +1,21 @@
+[deps]
+AcceleratedKernels = "6a4ca0a5-0e36-4168-a932-d9be78d558f1"
+Atomix = "a9b6321e-bd34-4604-b9c9-b65b8de01458"
+ExaModels = "1037b233-b668-4ce9-9b63-f9f681f55dd2"
+ExaPowerIO = "14903efe-9500-4d7f-a589-7ab7e15da6de"
+GPUArrays = "0c68f7d7-f131-5f86-a1c3-88cf8149b2d7"
+KernelAbstractions = "63c18a36-062a-441e-b654-da1e3ab1ce7c"
+LinearAlgebra = "37e2e46d-f89d-539d-b4ee-838fcccc9c8e"
+MadCore = "a65213e2-99b2-4dc2-8349-7a266ca2b67f"
+MadNLPCore = "38486723-7c71-48b9-ad12-dc22a86097e8"
+Printf = "de0858da-6303-5e67-8744-51eddeeeb8d7"
+SparseArrays = "2f01184e-e22b-5df5-ae63-d93ebab69eaf"
+SparseDirectSolver = "dc8e0fd9-41f1-440b-9624-22817132f700"
+oneAPI = "8f75cd03-7ff8-4ecb-9b8f-daf728133b1b"
+oneMadNLP = "94de30a0-4b21-4ba4-8ea5-b699003ba2ad"
+
+[sources]
+MadCore = {path = "../mi210/madnlp/MadCore"}
+MadNLPCore = {path = "../mi210/madnlp/MadNLPCore"}
+oneMadNLP = {path = "../mi210/madnlp/oneMadNLP"}
+SparseDirectSolver = {path = "../.."}

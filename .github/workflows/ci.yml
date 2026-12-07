@@ -4,9 +4,17 @@ name: Run tests
 # this ref runs the MI210 benchmark (bench/mi210) on the self-hosted AMD runner instead of the test suite.
 on:
   workflow_dispatch:
+    inputs:
+      job:
+        description: 'mi210-tune (SDSTuning sweep on the AMD runner) or intel (case78484 fused vs stock on headroom)'
+        required: true
+        default: 'mi210-tune'
+        type: choice
+        options: ['mi210-tune', 'intel']
 
 jobs:
   mi210-bench:
+    if: inputs.job == 'mi210-tune'
     runs-on: [self-hosted, linux, X64, gpu, amdgpu]
     timeout-minutes: 240
     steps:
@@ -33,3 +41,30 @@ jobs:
           path: |
             bench/mi210/results.log
             bench/mi210/tune.csv
+
+  intel-bench:
+    if: inputs.job == 'intel'
+    runs-on: [self-hosted, linux, X64, gpu, oneapi]
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@v4
+      - uses: julia-actions/setup-julia@latest
+        with:
+          version: '1.13'
+      - name: Machine
+        run: nproc && free -g && (lspci | grep -i -E "vga|display|3d" || true) && (sycl-ls || clinfo -l || true)
+      - name: MadNLP PR 781 (recover-gpu-perf head)
+        run: |
+          git clone -q https://github.com/madsuite-org/MadNLP.jl bench/mi210/madnlp
+          git -C bench/mi210/madnlp checkout -q 10d7a79e7a2a0ecdfb41c500a8708208422e9527
+          git -C bench/mi210/madnlp log --oneline -1
+      - name: Instantiate
+        run: julia --project=bench/intel -e 'using Pkg; Pkg.instantiate(); Pkg.status()'
+      - name: Benchmark (case78484; fused and stock SDS)
+        run: julia --project=bench/intel bench/intel/run.jl 2>&1 | tee bench/intel/results.log; exit ${PIPESTATUS[0]}
+        shell: bash
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: intel-results
+          path: bench/intel/results.log
