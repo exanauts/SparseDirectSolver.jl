@@ -87,6 +87,16 @@ for k in 1:2
         v = getproperty(st, f)
         v isa Number && rec("sds_$(f)", v)
     end
+    # (4) SDS alone on the final KKT matrix: 20 refactorizations and 20 solves, medians
+    M = s.kkt.linear_solver; K = M.inner
+    F = K.inner
+    rec("sds_pipeline", nameof(typeof(F)))
+    hasproperty(F, :ldl) && rec("sds_ldl", F.ldl)
+    tf = Float64[]; for _ in 1:20; push!(tf, @elapsed (SparseDirectSolver.factorize!(K); KA.synchronize(BACKEND))); end
+    rec("sds_alone_ms_per_factorize", round(sort(tf)[10] * 1e3; digits = 3))
+    xb = KA.ones(BACKEND, Float64, size(M.csc, 1))
+    ts = Float64[]; for _ in 1:20; push!(ts, @elapsed (SparseDirectSolver.solve!(K, xb); KA.synchronize(BACKEND))); end
+    rec("sds_alone_ms_per_solve", round(sort(ts)[10] * 1e3; digits = 3))
     rec("ms_per_factorize_per_level", round(c.factorization_time / NFACT[] * 1e3 / st.sdepth; digits = 4))
     rec("ms_per_solve_per_level", round(c.triangular_solve_time / NSOLVE[] * 1e3 / st.sdepth; digits = 4))
 end
