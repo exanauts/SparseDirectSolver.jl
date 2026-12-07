@@ -10,7 +10,7 @@ on:
         required: true
         default: 'mi210-tune'
         type: choice
-        options: ['mi210-tune', 'mi210-tune2', 'mi210-solve', 'intel', 'intel-tune']
+        options: ['mi210-tune', 'mi210-tune2', 'mi210-solve', 'mi210-probe', 'intel', 'intel-tune']
 
 jobs:
   mi210-bench:
@@ -34,7 +34,11 @@ jobs:
       - name: SDSTuning sweep (case78484, fused)
         run: julia --project=bench/mi210 bench/mi210/${{ inputs.job == 'mi210-tune2' && 'tune2' || 'tune' }}.jl 2>&1 | tee bench/mi210/results.log; exit ${PIPESTATUS[0]}
         shell: bash
-        if: inputs.job != 'mi210-solve'
+        if: inputs.job == 'mi210-tune' || inputs.job == 'mi210-tune2'
+      - name: Critical-path probe (case78484, fused; hop latency)
+        if: inputs.job == 'mi210-probe'
+        run: julia --project=bench/mi210 bench/mi210/probe.jl 2>&1 | tee bench/mi210/results.log; exit ${PIPESTATUS[0]}
+        shell: bash
       - name: Fused-solve constants sweep (case78484, fused)
         if: inputs.job == 'mi210-solve'
         run: bench/mi210/tune3.sh 2>&1 | tee bench/mi210/results.log; exit ${PIPESTATUS[0]}
@@ -48,6 +52,7 @@ jobs:
             bench/mi210/tune.csv
             bench/mi210/tune2.csv
             bench/mi210/tune3.csv
+            bench/mi210/probe.txt
 
   intel-bench:
     if: startsWith(inputs.job, 'intel')
