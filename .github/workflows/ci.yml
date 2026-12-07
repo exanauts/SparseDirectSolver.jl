@@ -41,7 +41,7 @@ jobs:
         shell: bash
       - name: Fused-solve constants sweep (case78484, fused)
         if: inputs.job == 'mi210-solve'
-        run: bench/mi210/tune3.sh 2>&1 | tee bench/mi210/results.log; exit ${PIPESTATUS[0]}
+        run: julia --project=bench/mi210 bench/mi210/tune3b.jl 2>&1 | tee bench/mi210/results.log; exit ${PIPESTATUS[0]}
         shell: bash
       - uses: actions/upload-artifact@v4
         if: always()
