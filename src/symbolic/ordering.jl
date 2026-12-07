@@ -257,31 +257,18 @@ function twin_classes(P::SymmetricPattern)
         end
         key[j] = h
     end
-    ord = sortperm(key)
+    # twins are adjacent: a class is found from its smallest member among that member's neighbors, whose keys
+    # (equal for twins) filter the exact comparisons
     class = zeros(Int, n)
-    k = 1
-    while k <= n                                  # a run of equal keys holds every class it meets
-        l = k
-        while l < n && key[ord[l + 1]] == key[ord[k]]
-            l += 1
-        end
-        for q in k:l
-            u = ord[q]
-            class[u] == 0 || continue
-            class[u] = u                          # provisional label: a member
-            for r in (q + 1):l
-                v = ord[r]
-                class[v] == 0 && _closed_twins(P, u, v) && (class[v] = u)
-            end
-        end
-        k = l + 1
-    end
-    id = zeros(Int, n)                            # renumber by the smallest member
     nc = 0
-    for v in 1:n
-        c = class[v]
-        id[c] == 0 && (nc += 1; id[c] = nc)
-        class[v] = id[c]
+    for u in 1:n
+        class[u] == 0 || continue
+        nc += 1
+        class[u] = nc
+        ku = key[u]
+        for v in neighbors(P, u)
+            v > u && class[v] == 0 && key[v] == ku && _closed_twins(P, u, v) && (class[v] = nc)
+        end
     end
     return class, nc
 end
