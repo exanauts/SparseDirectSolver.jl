@@ -39,8 +39,9 @@ jobs:
         if: inputs.job == 'mi210-prof'
         run: |
           which rocprofv3 && ls -d /opt/rocm* || { echo "no rocprofv3 on this runner"; exit 1; }
-          cp bench/mi210/LocalPreferences.system-rocm.toml bench/mi210/LocalPreferences.toml
-          julia --project=bench/mi210 -e 'using AMDGPU; AMDGPU.versioninfo()'
+          julia --project=bench/mi210 -e 'using AMDGPU; AMDGPU.set_rocm_version!(; local_rocm = true)'
+          cat bench/mi210/LocalPreferences.toml || true
+          julia --project=bench/mi210 -e 'using AMDGPU; AMDGPU.versioninfo(); println(AMDGPU.functional())'
           rocprofv3 --kernel-trace --output-format csv -d bench/mi210/prof -o trace -- julia --project=bench/mi210 bench/mi210/prof.jl 2>&1 | tee bench/mi210/results.log
           f=$(find bench/mi210/prof -name '*kernel_trace.csv' | head -1); test -n "$f" && python3 bench/mi210/prof_agg.py "$f" | tee bench/mi210/prof_summary.txt
         shell: bash

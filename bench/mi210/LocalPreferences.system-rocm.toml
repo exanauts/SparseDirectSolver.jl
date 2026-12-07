@@ -1,3 +1,0 @@
-[ROCm_Runtime]
-__clear__ = ["version", "arch"]
-local = "true"
