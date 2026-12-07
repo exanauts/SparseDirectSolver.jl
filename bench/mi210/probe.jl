@@ -48,12 +48,12 @@ end
 
 # (2) counting wrappers around the SDS calls MadNLP makes
 const SDSExt = Base.get_extension(MadCore, :MadCoreSDSExt)
-const NFACT = Ref(0); const NSOLVE = Ref(0); const SDST = Ref(0.0)
+const NFACT = Ref(0); const NSOLVE = Ref(0); const SDST = Ref(0.0); const SDSV = Float64[]
 @eval function MadCore.factorize!(M::$(SDSExt).SDSState)
     NFACT[] += 1
     KA.synchronize(BACKEND); t0 = time()   # queued earlier work finishes outside the SDS window
     M.opt.sds_analysis_each_factorization ? SparseDirectSolver.analyze!(M.inner) : SparseDirectSolver.factorize!(M.inner)
-    KA.synchronize(BACKEND); SDST[] += time() - t0
+    KA.synchronize(BACKEND); dt = time() - t0; SDST[] += dt; push!(SDSV, dt)
     M.improved = false
     return M
 end
@@ -67,7 +67,7 @@ data = load("pglib_opf_case78484_epigrids", Float64)
 opts = (preset = MadNLPCore.CondensedPreset, linear_solver = MadCore.SDSSolver, tol = 1e-8, sds_fused = true,
         print_level = MadCore.ERROR, max_iter = 3000, sds_tuning = tun)
 for k in 1:2
-    NFACT[] = 0; NSOLVE[] = 0; SDST[] = 0.0
+    NFACT[] = 0; NSOLVE[] = 0; SDST[] = 0.0; empty!(SDSV)
     m = acopf(data, Float64; backend = BACKEND)
     s = MadNLPCore.MadNLPSolver(MadNLPCore.ModelBarrier(m); opts...)
     local r
@@ -95,6 +95,10 @@ for k in 1:2
         M = M.inner
     end
     K = M.inner; F = K.inner
+    v = sort(SDSV) .* 1e3
+    rec("inrun_ms_first3", join(round.(SDSV[1:3] .* 1e3; digits = 1), " "))
+    rec("inrun_ms_min_median_max", join(round.((v[1], v[cld(end, 2)], v[end]); digits = 1), " "))
+    rec("inrun_ms_sum_top5", round(sum(v[end-4:end]); digits = 1))
     rec("inrun_sds_ms_per_factorize_synced", round(SDST[] / NFACT[] * 1e3; digits = 3))
     W = s.kkt.linear_solver
     chain = String[]; x = W
