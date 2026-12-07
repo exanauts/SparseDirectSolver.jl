@@ -5,6 +5,14 @@ All notable changes to SparseDirectSolver.jl are listed here. The format follows
 [Semantic Versioning](https://semver.org/). Task ids (`TNN`) refer to `TASKS.md`,
 whose Report blocks hold the details and the measurements.
 
+## [Unreleased]
+
+### Changed
+
+- `default_tuning` for non-CUDA backends (AMD, oneAPI): `solve_workgroup = 128` (was 64), about
+  7% faster on an MI210 for pglib case78484 through MadNLP, and faster on an Intel Max 1100
+  (`bench/ARCH-TUNING.md`).
+
 ## [0.4.1] - 2026-11-17
 
 ### Added

@@ -253,6 +253,30 @@ was first written against the stock response alone, which that matrix fails
 by 1.1× (#181); it now reads against the larger of the two responses plus the
 backward error, which is what the #177 analysis supports.
 
+## AMD fused-solve workgroup on an MI210 (gfx90a), December 2026
+
+Measured with the agent-scope `device_fence` of #209 (before it, the system-scope fallback
+wrote back and invalidated L2 at every hand-off on gfx90a and dominated every comparison).
+Workload: MadNLP (madsuite-org/MadNLP.jl#781, `CondensedPreset` + `SDSSolver`, Float64), pglib
+`case78484_epigrids`, fused pipeline, 110 iterations, second run of each configuration, on
+the exanauts `amdgpu` CI runner. Grid: `workgroup` {128, 256} × `solve_workgroup`
+{64, 128, 256} × `subtree_budgets` {[8192], [16384], [8192, 16384], [32768]}, with the
+previous default re-run after every six configurations to track the runner's drift.
+
+| configuration | total (s) | factorization (s) | solve (s) |
+|---|---|---|---|
+| previous default (wg 256, solve wg 64, [8192]), 5 interleaved runs | 17.0-17.7 (mean 17.45) | 9.6-10.9 | 3.9-5.1 |
+| wg 256, solve wg 128, [8192] / [16384] / [32768] | 16.1 / 15.9 / 16.1 | 9.4-10.1 | 3.7-4.3 |
+| wg 256, solve wg 256, [8192] | 16.1 | 10.2 | 3.4 |
+| wg 128, any solve wg and budget | 16.4-18.2 | 10.3-11.4 | 3.6-5.2 |
+
+`solve_workgroup = 128` is the one consistent gain (about 7%, just above the spread of the
+interleaved default runs); budgets and `workgroup = 128` show no consistent effect. The
+non-CUDA profile takes `solve_workgroup = 128`. On an Intel Data Center GPU Max 1100 the
+same knob was the largest mover of a sweep on the same workload (solve wg 64 / 128 / 256:
+48.1 / 43.1 / 39.9 s total), so the oneAPI backend, which shares the profile, moves in the
+same direction.
+
 ## Scripts
 
 The campaign's one-off sweep drivers (`race_repro.jl`, `fact_lib.jl`'s
