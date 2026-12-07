@@ -117,25 +117,43 @@ function ka_chol_diag_info!(info::AbstractVector{Int32}, L::AbstractArray)
     return info
 end
 
+# work items of a `_ka_chol_check_kernel!` workgroup
+const CHOL_CHECK_WG = 128
+
+# one workgroup per matrix: work item `li` scans the diagonal entries `li, li + G, …` and keeps its first failure,
+# the workgroup takes the smallest, so `info` is the first failing column as in a serial scan
 @kernel function _ka_chol_check_kernel!(info, A, n, idx, dmin)
     li = @index(Local, Linear)
     b = @index(Group, Linear)
-    if li == 1
-        @inbounds if info[idx + b - 1] == 0
-            st = Int32(0)
-            for j in 1:n
-                d = _get(A, j, j, b)
-                # dmin > 0: the Cholesky pivot-epsilon floor (issue #127) — potrf accepts
-                # any positive pivot, so a pivot that became tiny DURING elimination is
-                # only visible here, as a factor diagonal at or below sqrt(epsilon)
-                ok = dmin > zero(dmin) ? real(d) >= dmin : real(d) > zero(real(d))
-                if !(isfinite(real(d)) && ok && iszero(imag(d)))
-                    st = Int32(j)
-                    break
-                end
+    G = @groupsize()[1]
+    fails = @localmem Int32 (CHOL_CHECK_WG,)
+    keep = @localmem Bool (1,)
+    @inbounds begin
+        li == 1 && (keep[1] = info[idx + b - 1] == 0)
+        st = Int32(0)
+        j = li
+        while j <= n
+            d = _get(A, j, j, b)
+            # dmin > 0: the Cholesky pivot-epsilon floor (issue #127) — potrf accepts
+            # any positive pivot, so a pivot that became tiny DURING elimination is
+            # only visible here, as a factor diagonal at or below sqrt(epsilon)
+            ok = dmin > zero(dmin) ? real(d) >= dmin : real(d) > zero(real(d))
+            if !(isfinite(real(d)) && ok && iszero(imag(d)))
+                st = Int32(j)
+                break
             end
-            info[idx + b - 1] = st
+            j += G
         end
+        fails[li] = st
+    end
+    @synchronize
+    @inbounds if li == 1 && keep[1]
+        st = Int32(0)
+        for k in 1:G
+            v = fails[k]
+            v != 0 && (st == 0 || v < st) && (st = v)
+        end
+        info[idx + b - 1] = st
     end
 end
 
@@ -150,8 +168,8 @@ the first `j` whose diagonal entry `L[j, j]` is not a finite positive real
 """
 function ka_chol_check_info!(info::AbstractVector{Int32}, idx::Integer, L::AbstractMatrix, dmin::Real = 0.0)
     1 <= idx <= length(info) || throw(DimensionMismatch("info index $idx outside 1:$(length(info))"))
-    kernel! = _ka_chol_check_kernel!(KernelAbstractions.get_backend(L), 1)
-    kernel!(info, L, size(L, 1), Int(idx), real(eltype(L))(dmin); ndrange = 1)
+    kernel! = _ka_chol_check_kernel!(KernelAbstractions.get_backend(L), CHOL_CHECK_WG)
+    kernel!(info, L, size(L, 1), Int(idx), real(eltype(L))(dmin); ndrange = CHOL_CHECK_WG)
     return info
 end
 
@@ -167,7 +185,7 @@ function ka_chol_check_info!(info::AbstractVector{Int32}, offset::Integer, L::Ab
     0 <= offset && offset + nb <= length(info) ||
         throw(DimensionMismatch("info has length $(length(info)) < offset $offset + batch count $nb"))
     nb == 0 && return info
-    kernel! = _ka_chol_check_kernel!(KernelAbstractions.get_backend(L), 1)
-    kernel!(info, L, size(L, 1), Int(offset) + 1, real(eltype(L))(dmin); ndrange = nb)
+    kernel! = _ka_chol_check_kernel!(KernelAbstractions.get_backend(L), CHOL_CHECK_WG)
+    kernel!(info, L, size(L, 1), Int(offset) + 1, real(eltype(L))(dmin); ndrange = nb * CHOL_CHECK_WG)
     return info
 end
