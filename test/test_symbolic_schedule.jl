@@ -207,16 +207,18 @@ end
 @testset "device_fence on AMDGPU is agent scope, not the system-scope fallback" begin
     # The system-scope fallback (`Threads.atomic_fence()`) writes back and invalidates L2 at every
     # fence on gfx90a and later; the extension's method must compile to exactly the agent-scope fence.
-    for backend in BACKENDS
-        AMDGPU_LOADED && backend isa ROCBackend || continue
-        A = AMDGPU.rocconvert(AMDGPU.zeros(Float64, 4))
-        @test parentmodule(which(SDS.device_fence, Tuple{typeof(A)})) !== SDS
-        isa_of(f) = (io = IOBuffer(); AMDGPU.@device_code_gcn io = io @roc launch = false f(A); String(take!(io)))
-        count_cache_ops(s) = length(collect(eachmatch(r"buffer_(wbl2|invl2|wbinvl1|inv)\w*", s)))
-        k_sds(y) = (y[1] = 1.0; SDS.device_fence(y); y[2] = 2.0; nothing)
-        k_agent(y) = (y[1] = 1.0; AMDGPU.UnsafeAtomics.fence(AMDGPU.UnsafeAtomics.seq_cst, AMDGPU.syncscope_agent);
-                      y[2] = 2.0; nothing)
-        @test count_cache_ops(isa_of(k_sds)) == count_cache_ops(isa_of(k_agent))
+    # AMDGPU's macros expand when the file is read, so this block is evaluated only where AMDGPU is loaded
+    if AMDGPU_LOADED && any(b -> b isa ROCBackend, BACKENDS)
+        @eval begin
+            A = AMDGPU.rocconvert(AMDGPU.zeros(Float64, 4))
+            @test parentmodule(which(SDS.device_fence, Tuple{typeof(A)})) !== SDS
+            isa_of(f) = (io = IOBuffer(); AMDGPU.@device_code_gcn io = io @roc launch = false f(A); String(take!(io)))
+            count_cache_ops(s) = length(collect(eachmatch(r"buffer_(wbl2|invl2|wbinvl1|inv)\w*", s)))
+            k_sds(y) = (y[1] = 1.0; SDS.device_fence(y); y[2] = 2.0; nothing)
+            k_agent(y) = (y[1] = 1.0; AMDGPU.UnsafeAtomics.fence(AMDGPU.UnsafeAtomics.seq_cst, AMDGPU.syncscope_agent);
+                          y[2] = 2.0; nothing)
+            @test count_cache_ops(isa_of(k_sds)) == count_cache_ops(isa_of(k_agent))
+        end
     end
 end
 
