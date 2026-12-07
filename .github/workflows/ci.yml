@@ -10,7 +10,7 @@ on:
         required: true
         default: 'mi210-tune'
         type: choice
-        options: ['mi210-tune', 'mi210-tune2', 'mi210-solve', 'mi210-probe', 'mi210-prof', 'mi210-fence', 'intel', 'intel-tune']
+        options: ['mi210-tune', 'mi210-tune2', 'mi210-solve', 'mi210-probe', 'mi210-prof', 'mi210-fence', 'intel', 'intel-tune', 'intel-fence']
 
 jobs:
   mi210-bench:
@@ -92,6 +92,12 @@ jobs:
         run: julia --project=bench/intel bench/intel/run.jl 2>&1 | tee bench/intel/results.log; exit ${PIPESTATUS[0]}
         shell: bash
         if: inputs.job == 'intel'
+      - name: Fence-scope experiment (hop latency, case78484 with a device-scope device_fence)
+        if: inputs.job == 'intel-fence'
+        env:
+          TUNE_OUT: ${{ github.workspace }}/bench/intel
+        run: julia --project=bench/intel bench/intel/fence.jl 2>&1 | tee bench/intel/results.log; exit ${PIPESTATUS[0]}
+        shell: bash
       - name: SDSTuning sweeps, both rounds (case78484, fused)
         if: inputs.job == 'intel-tune'
         env:
@@ -110,3 +116,4 @@ jobs:
             bench/intel/results.log
             bench/intel/tune.csv
             bench/intel/tune2.csv
+            bench/intel/fence.txt
