@@ -22,8 +22,8 @@ function sites(F, x, b)
     agg = Dict{String, Tuple{Int, Int}}()
     for a in r.allocs
         fr = a.stacktrace
-        i = findfirst(f -> !occursin(r"/(Base|Core|boot|array|essentials|tuple|ntuple|abstractarray|namedtuple|reflection)\.jl$|^\s*$", string(f.file)) &&
-                           !(string(f.func) in ("jl_gc_alloc", "ijl_gc_alloc", "_new_array", "Array", "Vector", "Memory")), fr)
+        i = findfirst(f -> !f.from_c && endswith(string(f.file), ".jl") &&
+                           !occursin(r"(^|/)(boot|array|essentials|tuple|ntuple|abstractarray|namedtuple|reflection|genericmemory|dict|abstractdict|refpointer|pointer|subarray|range)\.jl$", string(f.file)), fr)
         key = i === nothing ? "?" : string(fr[i].func, " @ ", basename(string(fr[i].file)), ":", fr[i].line,
                                            "  <- ", (i < length(fr) ? string(fr[i + 1].func, " @ ", basename(string(fr[i + 1].file)), ":", fr[i + 1].line) : ""))
         n, s = get(agg, key, (0, 0))
