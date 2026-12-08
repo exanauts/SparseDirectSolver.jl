@@ -59,6 +59,8 @@ struct SymmetricPattern
         end
         return new(Int(n), colptr, rowval)
     end
+    # arrays built by `device_symmetric_pattern`, which satisfy the invariants by construction
+    SymmetricPattern(n::Int, colptr::Vector{Int}, rowval::Vector{Int}, ::Val{:trusted}) = new(n, colptr, rowval)
 end
 
 Base.size(P::SymmetricPattern) = (P.n, P.n)
@@ -131,6 +133,23 @@ function _host_pattern(rowptr::AbstractVector{<:Integer}, colval::AbstractVector
     return rp, cv
 end
 
+# the checks of `_host_pattern` (same errors, same order) on host arrays of the given index base, without copies
+function _check_pattern_arrays(rowptr::AbstractVector{<:Integer}, colval::AbstractVector{<:Integer}, n::Integer, index)
+    shift = _index_base(index) == INDEX_ZERO ? 1 : 0      # added to an index to make it 1-based
+    length(rowptr) == n + 1 ||
+        throw(InvalidValueError("length(rowptr) = $(length(rowptr)) does not match n + 1 = $(n + 1)"))
+    (rowptr[1] + shift == 1 && rowptr[end] + shift == length(colval) + 1) ||
+        throw(InvalidValueError("rowptr must start at the index base and end at nnz + base"))
+    for r in 1:n
+        rowptr[r] <= rowptr[r + 1] || throw(InvalidValueError("rowptr is not nondecreasing at row $r"))
+    end
+    lo, hi = 1 - shift, n - shift
+    @inbounds for c in colval
+        lo <= c <= hi || throw(InvalidValueError("column index $c out of range for n = $n"))
+    end
+    return nothing
+end
+
 # Triplets (row, col, nzval index) of the stored entries selected by the view.
 function _selected_entries(rp, cv, n, structure, view)
     keep = _entry_filter(structure, view)
@@ -153,7 +172,7 @@ function SymmetricPattern(rowptr::AbstractVector{<:Integer}, colval::AbstractVec
     v = _matrix_view(view)
     if device !== nothing && device_maps_supported(device, s, v, n, length(colval), 0)
         colptr_d, rowval_d = device_symmetric_pattern(device, rowptr, colval, n, v, index)
-        return SymmetricPattern(Int(n), colptr_d, rowval_d)
+        return SymmetricPattern(Int(n), colptr_d, rowval_d, Val(:trusted))
     end
     rp, cv = _host_pattern(rowptr, colval, n, index)
     rows, cols, _ = _selected_entries(rp, cv, n, s, v)

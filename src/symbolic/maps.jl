@@ -286,7 +286,7 @@ fields are shared. Raises [`InvalidValueError`](@ref) when an index or offset
 does not fit in `INT`.
 """
 function Adapt.adapt(backend::KernelAbstractions.Backend, S::Symbolic, ::Type{INT}) where {INT <: Signed}
-    maps = map(f -> _index_vector(backend, Array(getfield(S, f)), INT, f), DEVICE_MAPS)
+    maps = map(f -> (x = getfield(S, f); _index_vector(backend, x isa Array ? x : Array(x), INT, f)), DEVICE_MAPS)
     VI = typeof(first(maps))
     return Symbolic{INT, VI}(S.n, S.nnz, S.structure, S.view, S.index, S.elsize, S.partition, S.schedule,
                              S.layout, maps...)

@@ -134,9 +134,10 @@ end
 
 # offline placement: the blocks in `order`, each at the lowest offset clear of
 # the blocks placed before it whose lifetimes overlap its own. `starts[t]` and
-# `stops[t]` hold the placed blocks live in step `t`, sorted; they never overlap
-# within a step, so both vectors are sorted and one binary search finds the
-# first block of a step that could collide with `off:(off + len - 1)`.
+# `stops[t]` hold the entries in use in step `t` as disjoint runs, sorted and
+# coalesced (blocks placed end to end form one run), so one binary search finds
+# the first run of a step that could collide with `off:(off + len - 1)` and the
+# scan past it steps over whole runs rather than single blocks.
 function _place_offline!(cb_ptr, cb_len, cb_first, cb_last, order, nsteps)
     starts = [Int[] for _ in 0:nsteps]
     stops = [Int[] for _ in 0:nsteps]
@@ -147,22 +148,43 @@ function _place_offline!(cb_ptr, cb_len, cb_first, cb_last, order, nsteps)
         while moved
             moved = false
             for t in (cb_first[s] + 1):(cb_last[s] + 1)
-                i = searchsortedfirst(stops[t], off)
-                while i <= length(stops[t]) && starts[t][i] <= off + len - 1
-                    off = stops[t][i] + 1
+                st, sp = starts[t], stops[t]
+                i = searchsortedfirst(sp, off)
+                while i <= length(sp) && st[i] <= off + len - 1
+                    off = sp[i] + 1
                     moved = true
                     i += 1
                 end
             end
         end
         cb_ptr[s] = off
+        last = off + len - 1
         for t in (cb_first[s] + 1):(cb_last[s] + 1)
-            i = searchsortedfirst(starts[t], off)
-            insert!(starts[t], i, off)
-            insert!(stops[t], i, off + len - 1)
+            _insert_run!(starts[t], stops[t], off, last)
         end
     end
     return cb_ptr
+end
+
+# insert the run `lo:hi` (disjoint from the others) into the sorted runs `st`/`sp`, merging it with a neighbour
+# that ends at `lo - 1` or starts at `hi + 1`
+function _insert_run!(st::Vector{Int}, sp::Vector{Int}, lo::Int, hi::Int)
+    i = searchsortedfirst(st, lo)                 # first run after lo:hi
+    left = i > 1 && sp[i - 1] == lo - 1
+    right = i <= length(st) && st[i] == hi + 1
+    if left && right
+        sp[i - 1] = sp[i]
+        deleteat!(st, i)
+        deleteat!(sp, i)
+    elseif left
+        sp[i - 1] = hi
+    elseif right
+        st[i] = lo
+    else
+        insert!(st, i, lo)
+        insert!(sp, i, hi)
+    end
+    return nothing
 end
 
 _high_water(cb_ptr, cb_len, ids) = maximum((cb_ptr[s] + cb_len[s] - 1 for s in ids); init = 0)
