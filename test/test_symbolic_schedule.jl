@@ -204,6 +204,29 @@ end
     @test thrown(() -> setparam!(Options(), "memory_budget", 1)) isa ArgumentError
 end
 
+@testset "device_fence on AMDGPU is agent scope, not the system-scope fallback" begin
+    # The system-scope fallback (`Threads.atomic_fence()`) writes back and invalidates L2 at every
+    # fence on gfx90a and later; the extension's method must compile to exactly the agent-scope fence.
+    # AMDGPU's macros expand when the file is read, so this block is evaluated only where AMDGPU is loaded
+    if AMDGPU_LOADED && any(b -> b isa ROCBackend, BACKENDS)
+        @eval begin
+            A = AMDGPU.rocconvert(AMDGPU.zeros(Float64, 4))
+            @test parentmodule(which(SDS.device_fence, Tuple{typeof(A)})) !== SDS
+            isa_of(f) = (io = IOBuffer(); AMDGPU.@device_code_gcn io = io @roc launch = false f(A); String(take!(io)))
+            count_cache_ops(s) = length(collect(eachmatch(r"buffer_(wbl2|invl2|wbinvl1|inv)\w*", s)))
+            k_sds(y) = (y[1] = 1.0; SDS.device_fence(y); y[2] = 2.0; nothing)
+            k_agent(y) = (y[1] = 1.0; AMDGPU.UnsafeAtomics.fence(AMDGPU.UnsafeAtomics.seq_cst, AMDGPU.syncscope_agent);
+                          y[2] = 2.0; nothing)
+            # target-independent: the LLVM IR carries the agent-scope fence, not the scope-less (system) one of
+            # `Threads.atomic_fence()`; the instruction count below only differs on gfx90a and later
+            ir = (io = IOBuffer(); AMDGPU.@device_code_llvm io = io @roc launch = false k_sds(A); String(take!(io)))
+            @test occursin(r"fence syncscope\(\"agent\"\) seq_cst", ir)
+            @test !occursin(r"fence seq_cst", ir)
+            @test count_cache_ops(isa_of(k_sds)) == count_cache_ops(isa_of(k_agent))
+        end
+    end
+end
+
 @testset "local memory per backend: max_local_bytes (issue #60)" begin
     # the ladder ends at 64 KiB; a budget picks the largest class it holds
     @test SDS.SUBTREE_LOCAL_SIZES[end] == 65536

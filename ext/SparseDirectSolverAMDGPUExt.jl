@@ -37,6 +37,19 @@ SparseDirectSolver.max_local_bytes(::ROCBackend) =
 # resident workgroups make progress while others spin (the fused solve of solve_alg = "algo1", T36)
 SparseDirectSolver.forward_progress(::ROCBackend) = true
 
+"""
+    device_fence(::ROCDeviceArray)
+
+The agent-scope (whole-GPU) seq_cst fence in the fused kernels, instead of the system-scope
+fence `Threads.atomic_fence()` lowers to, as `device_fence(::CuDeviceArray)` does on CUDA (#154).
+On gfx90a and later a system-scope fence also writes back and invalidates the L2 cache
+(`buffer_wbl2`, `buffer_invl2`) at every dependency hand-off of the fused factorization and
+solve; on gfx906 the two scopes compile to the same instructions. The counters the fused
+kernels spin on are device-scope atomics (Atomix), so agent scope is the scope they need.
+"""
+@inline SparseDirectSolver.device_fence(::AMDGPU.ROCDeviceArray) =
+    AMDGPU.UnsafeAtomics.fence(AMDGPU.UnsafeAtomics.seq_cst, AMDGPU.syncscope_agent)
+
 # ---------------------------------------------------------------------------
 # vendor dense bindings (see `src/dense/vendor.jl` for the contracts)
 
