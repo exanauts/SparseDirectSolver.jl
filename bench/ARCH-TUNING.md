@@ -271,8 +271,8 @@ previous default re-run after every six configurations to track the runner's dri
 | wg 128, any solve wg and budget | 16.4-18.2 | 10.3-11.4 | 3.6-5.2 |
 
 This depends on #209. Under the system-scope fallback fence, an earlier sweep of the same
-workload on the same runner (workgroup 256, [8192]) measured the solve at 14.8 / 18.2-18.5 /
-22.8-24.0 s for `solve_workgroup` 64 / 128 / 256, i.e. 128 slower than 64.
+workload on the same runner (workgroup 256, [8192]) measured the warm solve at 14.2-14.8 / 18.2-18.5 /
+22.8-24.0 s for `solve_workgroup` 64 / 128 / 256 (spin cap 16 and 128), i.e. 128 slower than 64.
 
 `solve_workgroup = 128` is the one consistent gain (about 7%, just above the spread of the
 interleaved default runs); budgets and `workgroup = 128` show no consistent effect. The
