@@ -11,7 +11,8 @@ whose Report blocks hold the details and the measurements.
 
 - `default_tuning` for non-CUDA backends (AMD, oneAPI): `solve_workgroup = 128` (was 64), about
   7% faster on an MI210 for pglib case78484 through MadNLP, and faster on an Intel Max 1100
-  (`bench/ARCH-TUNING.md`).
+  (`bench/ARCH-TUNING.md`). Measured with, and depends on, the agent-scope AMDGPU `device_fence`
+  of #209.
 
 ## [0.4.1] - 2026-11-17
 

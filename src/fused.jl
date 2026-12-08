@@ -61,7 +61,8 @@ workgroup 128 (T34, measured on an H200; sm_70/80 not re-measured).
 1536-thread parts (sm_86/89, Blackwell workstation): merged wides, 8K budgets,
 solve workgroup 64 (T34 did not measure them).
 AMD (gfx906-measured): merged, 8K, workgroup 256, spin cap 16; fused-solve workgroup 128
-(MI210, gfx90a, with the agent-scope `device_fence` of #209). A backend
+(MI210, gfx90a, with the agent-scope `device_fence` of #209; depends on it: with the system-scope
+fallback fence the same sweep measured 128 slower than 64 on that GPU). A backend
 without a CUDA resident-thread count (`max_threads_per_multiprocessor` returns
 0: AMDGPU, oneAPI, Metal, the CPU backend, anything but CUDA) gets this AMD
 profile.
