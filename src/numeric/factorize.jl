@@ -10,23 +10,33 @@
 "Workgroup size of the per-phase reduction of the front statistics."
 const STATS_WORKGROUP = 256
 
-@kernel function _cholesky_stats_kernel!(stats_all, info_all, super_ptr, front_ncols, ns, schur, bm, ::Val{WG},
-                                         ::Val{NF}, ::Val{LOG2WG}) where {WG, NF, LOG2WG}
+# the statistics of every front of every active member, one work item per (member, front)
+@kernel function _cholesky_stats_fill_kernel!(stats_all, info_all, front_ncols, ns, schur, bm, ::Val{NF}) where {NF}
+    i = @index(Global, Linear)
+    @inbounds if i <= ns * bm.nact
+        g = (i - 1) ÷ ns + 1
+        s = i - (g - 1) * ns
+        stats = _mview(stats_all, _bm_gmember(bm, g), bm.nbatch)
+        fi = Int64(_iview(info_all, _bm_gmember(bm, g), bm.nbatch)[s])
+        base = (s - 1) * NF
+        stats[base + 1] = s == schur ? Int64(0) : fi == 0 ? Int64(front_ncols[s]) : fi - 1
+        for k in 2:(NF - 1)
+            stats[base + k] = 0
+        end
+        stats[base + NF] = fi
+    end
+end
+
+# the smallest failed factor column of every active member into `info[ns + 1]`, one workgroup per member
+@kernel function _cholesky_stats_kernel!(info_all, super_ptr, ns, bm, ::Val{WG}, ::Val{LOG2WG}) where {WG, LOG2WG}
     li = @index(Local, Linear)
     G = @index(Group, Linear)
     best = @localmem Int64 (WG,)
     @inbounds begin
-        stats = _mview(stats_all, _bm_gmember(bm, G), bm.nbatch)
         info = _iview(info_all, _bm_gmember(bm, G), bm.nbatch)
         m = typemax(Int64)
         for s in li:WG:ns
             fi = Int64(info[s])
-            base = (s - 1) * NF
-            stats[base + 1] = s == schur ? Int64(0) : fi == 0 ? Int64(front_ncols[s]) : fi - 1
-            for k in 2:(NF - 1)
-                stats[base + k] = 0
-            end
-            stats[base + NF] = fi
             fi > 0 && (m = min(m, Int64(super_ptr[s]) + fi - 1))
         end
         best[li] = m
@@ -77,7 +87,8 @@ Fill the per-front statistics of a Cholesky factorization from the per-front
 minus one; `info` = the failed local column; the unfactored Schur root counts
 nothing) and reduce the smallest failed
 factor column into `numeric.info[ns + 1]` (0 = none), for every active batch
-member. One workgroup per member, no atomics. Asynchronous.
+member: one work item per front fills the statistics, then one workgroup per member
+reduces the status, no atomics. Asynchronous.
 """
 function cholesky_stats!(N::Numeric, S::Symbolic)
     bm = batch_map(N)
@@ -89,10 +100,12 @@ function cholesky_stats!(N::Numeric, S::Symbolic)
         return N
     end
     WG = STATS_WORKGROUP
+    ns = nsupernodes(S)
+    ns * bm.nact > 0 &&
+        _cholesky_stats_fill_kernel!(backend, WG)(N.stats, N.info, S.front_ncols, ns, S.schedule.schur, bm,
+                                                   Val(FRONT_STATS_FIELDS); ndrange = ns * bm.nact)
     kernel! = _cholesky_stats_kernel!(backend, WG)
-    kernel!(N.stats, N.info, S.super_ptr, S.front_ncols, nsupernodes(S), S.schedule.schur, bm, Val(WG),
-            Val(FRONT_STATS_FIELDS),
-            Val(_ilog2(WG)); ndrange = WG * bm.nact)
+    kernel!(N.info, S.super_ptr, ns, bm, Val(WG), Val(_ilog2(WG)); ndrange = WG * bm.nact)
     return N
 end
 
