@@ -108,7 +108,8 @@ Fills `numeric.factor` (unit-lower panels), `numeric.d`, `numeric.piv`,
 `numeric.pivot_kind` and the per-front `numeric.stats` (`npos, nneg, nzero,
 nperturbed, n2x2, info`; `nzero` counts pivots that were exactly zero before
 their perturbation; `npos`/`nneg` count the signs of D after perturbation, a 2×2
-block with negative determinant counting one of each, and stay `0` for complex
+block with negative determinant counting one of each and a kept NaN pivot
+counting as negative, and stay `0` for complex
 symmetric matrices, which have no inertia). An exactly zero 1×1 pivot is
 always tiny; with `ε = 0` its perturbation leaves it zero and the
 factorization fails there: the front's `info` statistic is the failed local

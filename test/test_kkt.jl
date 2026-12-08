@@ -854,3 +854,25 @@ end
     check_nan_pivots(N.d, N.pivot_kind, n, (npos, 0, nneg))
     @test SDS.pivot_stats(N).nneg == nneg && SDS.pivot_stats(N).npos == npos
 end
+
+# the LDLᴴ branch (complex Hermitian "H") takes the same `real(dk)` rule: a NaN pivot is kept and counts as negative
+@testset "NaN pivot, reference LDLᴴ: $T" for T in eltypes_among((ComplexF32, ComplexF64))
+    R = real(T)
+    B = grid_kkt_matrix(R, 10, 10, 1.0)
+    I_, J_, V_ = findnz(B)
+    A = sparse(I_, J_, [i > j ? T(v, R(0.01)) : i < j ? T(v, -R(0.01)) : T(v) for (i, j, v) in zip(I_, J_, V_)])
+    @test A == A'
+    A[37, 37] = T(NaN)
+    n = size(A, 1)
+    S, N, info, _ = reference_ldlt(A; opts = Options(pivot_type = 'N', pivot_epsilon = 1e-4))
+    @test info == 0
+    d, kinds = N.d[1:n], N.pivot_kind[1:n]
+    nan = isnan.(d)
+    @test any(nan)
+    @test !any(==(SDS.PIVOT_KIND_PERTURBED), kinds[nan])
+    rd = real.(d)
+    npos, nneg = count(>(0), rd), count(x -> !(x > 0) && !iszero(x), rd)
+    @test count(nan) <= nneg
+    @test npos + nneg == n
+    @test SDS.pivot_stats(N).nneg == nneg && SDS.pivot_stats(N).npos == npos
+end
