@@ -108,7 +108,8 @@ Fills `numeric.factor` (unit-lower panels), `numeric.d`, `numeric.piv`,
 `numeric.pivot_kind` and the per-front `numeric.stats` (`npos, nneg, nzero,
 nperturbed, n2x2, info`; `nzero` counts pivots that were exactly zero before
 their perturbation; `npos`/`nneg` count the signs of D after perturbation, a 2×2
-block with negative determinant counting one of each, and stay `0` for complex
+block with negative determinant counting one of each and a kept NaN pivot
+counting as negative, and stay `0` for complex
 symmetric matrices, which have no inertia). An exactly zero 1×1 pivot is
 always tiny; with `ε = 0` its perturbation leaves it zero and the
 factorization fails there: the front's `info` statistic is the failed local
@@ -395,7 +396,7 @@ function _ldlt_front!(F::Matrix{T}, w::Int, prm::_LDLTParams, signof) where {T}
             _swap_front!(F, k, c, w, lp)
             d = prm.herm ? T(real(F[k, k])) : F[k, k]
             kind[k] = PIVOT_KIND_1X1
-            if !(abs(d) >= prm.eps) || iszero(d)      # tiny (or NaN, or exactly zero): perturb
+            if abs(d) < prm.eps || iszero(d)          # tiny or exactly zero: perturb (a NaN pivot is kept, as CHOLMOD's)
                 iszero(d) && (st[STAT_NZERO] += 1)
                 d = _perturbation_sign(d, signof(lp[k]), prm.herm) * prm.eps
                 kind[k] = PIVOT_KIND_PERTURBED
@@ -406,7 +407,7 @@ function _ldlt_front!(F::Matrix{T}, w::Int, prm::_LDLTParams, signof) where {T}
             F[k, k] = d
             dd[k] = d
             if prm.herm
-                real(d) > 0 ? (st[STAT_NPOS] += 1) : real(d) < 0 && (st[STAT_NNEG] += 1)
+                real(d) > 0 ? (st[STAT_NPOS] += 1) : !iszero(real(d)) && (st[STAT_NNEG] += 1)   # NaN too, as CHOLMOD
             end
             for i in (k + 1):f
                 l = F[i, k] / d

@@ -5,6 +5,18 @@ All notable changes to SparseDirectSolver.jl are listed here. The format follows
 [Semantic Versioning](https://semver.org/). Task ids (`TNN`) refer to `TASKS.md`,
 whose Report blocks hold the details and the measurements.
 
+## [Unreleased]
+
+### Changed
+
+- LDLᵀ pivots as CHOLMOD's (#207): a NaN or infinite pivot is kept on both
+  pipelines (the stock kernel and the reference replaced a NaN pivot, the fused
+  LDLᵀ failed the factorization with `info ≠ 0`), and the inertia counts a
+  pivot as positive if it is `> 0`, zero if it is `0`, and negative otherwise,
+  NaN included. A NaN propagates through the rest of its front and its
+  ancestors, so `"info"` stays `0` and the NaN shows in `"inertia"`, as the
+  wrong inertia an interior-point method corrects by regularizing.
+
 ## [0.4.1] - 2026-11-17
 
 ### Added

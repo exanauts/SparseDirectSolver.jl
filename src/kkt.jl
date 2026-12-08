@@ -85,9 +85,8 @@ Keywords:
   cuDSS), on both pipelines. With `:ldl` and `pivoting = :none` or
   `:diagonal` a pivot `d` with `|d| < pivot_epsilon` becomes
   `±pivot_epsilon`; `0` replaces none, and a zero pivot then fails the
-  factorization. On the fused pipeline a NaN or infinite pivot fails the
-  factorization (`info ≠ 0`); with `:diagonal` only in the fronts wider than
-  64, the others follow the stock rule.
+  factorization. On both pipelines a NaN or infinite pivot is kept, as
+  CHOLMOD's, and the inertia counts a NaN pivot as negative.
 * `pivot_sign = nothing`: `:ldl` only, a vector of `n` entries in `(-1, 0, 1)`,
   the `"pivot_sign"` a replaced pivot takes (an interior-point method passes
   `1` for the primal and `-1` for the dual rows; `0` or `nothing`: the sign of
