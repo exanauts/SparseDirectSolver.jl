@@ -3174,6 +3174,12 @@ function _fused_factorize!(F::FusedSolver, p::SDS.Phase)
     # read of the untyped plan field allocated on every refactorization
     F.info = _fused_refactor!(F)
     F.stage = SDS.STAGE_FACTORIZED
+    # the inner DirectSolver holds the fused factor: its stage follows, so that its data parameters ("inertia",
+    # "npivots" of a Cholesky, read through `getparam(F.inner, …)`) and a later "refactorization" are accepted
+    s = F.inner
+    fill!(s.info, F.info)
+    s.stage = SDS.STAGE_FACTORIZED
+    p == SDS.PHASE_FACTORIZATION && (s.fresh_factorization = false)
     return F
 end
 
