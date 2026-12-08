@@ -317,6 +317,36 @@ end
 const IB = 32
 const INVWG = 128
 
+# fronts of width <= INV_NARROW get their inverse from `invert_narrow_kernel!`: a workgroup of the blocked
+# kernel per front would hold IB² entries of local memory four times over for a front of a few columns
+const INV_NARROW = 16
+
+# column `c` of inv(L11) of front `v` per work item (`cv`, `cc`: the (front, column) pairs), by the forward
+# substitution of the blocked kernel's diagonal block in the same order, so the result has the same bits
+@kernel function invert_narrow_kernel!(inv11, @Const(factor), @Const(inv_ptr), @Const(cv), @Const(cc),
+                                       @Const(front_ptr), @Const(front_nrows), @Const(front_ncols), npairs)
+    t = @index(Global, Linear)
+    @inbounds if t <= npairs
+        TT = eltype(inv11)
+        v = Int(cv[t])
+        c = Int(cc[t])
+        f = Int(front_nrows[v])
+        w = Int(front_ncols[v])
+        p0 = Int(front_ptr[v]) - 1
+        cb = Int(inv_ptr[v]) - 1 + (c - 1) * w
+        for k in 1:(c - 1)
+            inv11[cb + k] = zero(TT)
+        end
+        for k in c:w
+            acc = k == c ? one(TT) : zero(TT)
+            for m in c:(k - 1)
+                acc -= factor[p0 + (m - 1) * f + k] * inv11[cb + m]
+            end
+            inv11[cb + k] = acc / factor[p0 + (k - 1) * f + k]
+        end
+    end
+end
+
 @kernel function invert_blocked_kernel!(inv11, @Const(factor), @Const(inv_ptr), @Const(pv), @Const(pj),
                                         @Const(front_ptr), @Const(front_nrows), @Const(front_ncols),
                                         ::Val{WGV}) where {WGV}
@@ -449,22 +479,38 @@ function build_inverse(s)
     T = eltype(s.numeric.factor)
     inv11 = KA.zeros(backend, T, p - 1)
     inv_ptr = _dvec(backend, inv_ptr_h)
-    # (front, block column) pairs, the longest block columns first
+    # (front, block column) pairs of the fronts wider than INV_NARROW, the longest block columns first, and the
+    # (front, column) pairs of the narrower ones
     pairs = Tuple{Int32, Int32}[]
+    cols = Tuple{Int32, Int32}[]
     for v in 1:ns
         width[v] <= MW || continue
-        for J in 0:(cld(width[v], IB) - 1)
-            push!(pairs, (Int32(v), Int32(J)))
+        if width[v] <= INV_NARROW
+            for c in 1:width[v]
+                push!(cols, (Int32(v), Int32(c)))
+            end
+        else
+            for J in 0:(cld(width[v], IB) - 1)
+                push!(pairs, (Int32(v), Int32(J)))
+            end
         end
     end
     sort!(pairs; by = q -> cld(width[q[1]], IB) - q[2], rev = true)
     pv = _dvec(backend, first.(pairs))
     pj = _dvec(backend, last.(pairs))
+    cv = _dvec(backend, first.(cols))
+    cc = _dvec(backend, last.(cols))
     np = length(pairs)
-    invert! = () -> (np > 0 && invert_blocked_kernel!(backend, INVWG)(inv11, s.numeric.factor, inv_ptr, pv, pj,
-                                                                       S.front_ptr, S.front_nrows, S.front_ncols,
-                                                                       Val(INVWG); ndrange = INVWG * np); nothing)
-    bytes = Int64(sizeof(T)) * (p - 1) + Int64(sizeof(Int64)) * (ns + 1) + Int64(2 * sizeof(Int32)) * np
+    nc = length(cols)
+    invert! = () -> begin
+        np > 0 && invert_blocked_kernel!(backend, INVWG)(inv11, s.numeric.factor, inv_ptr, pv, pj, S.front_ptr,
+                                                         S.front_nrows, S.front_ncols, Val(INVWG);
+                                                         ndrange = INVWG * np)
+        nc > 0 && invert_narrow_kernel!(backend, INVWG)(inv11, s.numeric.factor, inv_ptr, cv, cc, S.front_ptr,
+                                                        S.front_nrows, S.front_ncols, nc; ndrange = nc)
+        nothing
+    end
+    bytes = Int64(sizeof(T)) * (p - 1) + Int64(sizeof(Int64)) * (ns + 1) + Int64(2 * sizeof(Int32)) * (np + nc)
     return inv11, inv_ptr, invert!, bytes
 end
 
