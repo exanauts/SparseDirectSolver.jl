@@ -5,6 +5,18 @@ All notable changes to SparseDirectSolver.jl are listed here. The format follows
 [Semantic Versioning](https://semver.org/). Task ids (`TNN`) refer to `TASKS.md`,
 whose Report blocks hold the details and the measurements.
 
+## [Unreleased]
+
+### Fixed
+
+- Code that a downstream package precompiles through `KKTSolver` (its constructor, `factorize!`,
+  `analyze!`) or `capabilities` is no longer dropped from that package's image at load (#208). From
+  callers with abstract argument types, inference followed the first factorization and the capability
+  probe into KernelAbstractions' CPU backend, whose threading builds an opaque closure that Julia 1.13
+  cannot verify when loading an image; both are now called through an inference barrier. In a
+  package precompiling a MadNLP solve on CUDA with SparseDirectSolver, the first solve compiles none
+  of the solver path (6 entry points before) and takes 0.83 s instead of 3.0 s.
+
 ## [0.4.1] - 2026-11-17
 
 ### Added
