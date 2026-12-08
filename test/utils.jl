@@ -958,7 +958,17 @@ launch of the fused factorization kernel per cycle (56 arguments since the
 diagonal pivoting of #167) is 42 KB of a cycle measured at 79–82 KB for the
 same matrices, and at 101.6 KB for the cycle with the most solves
 (`ir_n_steps = 2`, three solves), with or without
-`ONEAPI_SYNC_EACH_SUBMISSION`, hence 112 KiB there.
+`ONEAPI_SYNC_EACH_SUBMISSION`, hence 112 KiB there. oneAPI.jl 2.11 converts the
+launch arguments with `ntuple(i -> kernel_convert(args[i], refs), Val(N))`
+(`convert_arguments`, `src/compiler/execution.jl`); the closure is not inlined
+for the 56-argument kernel, so every `args[i]` indexes the heterogeneous tuple
+dynamically and allocates. Measured on an Intel Max 1100 (runner `headroom`,
+Julia 1.13, GPUCompiler 2.26.0 under both versions; Float32/Float64):
+82.8/83.2 KB (2.10) against 123.8/122.1 KB (2.11) for the `matching_alg`
+cycle of `grid_kkt_matrix` 30×30, and 114.6–114.8/106.7 KB against
+206.0/197.9 KB for the `ir_n_steps = 2` cycle, of which 94 KB in 823
+allocations at that `ntuple` (31 KB at the `map` it replaced); Aurora (Max
+1550) measured 188.8 KB for the same cycle. Hence 224 KiB on oneAPI.
 """
 fused_cycle_alloc_budget(backend) = 64 * 1024
-ONEAPI_LOADED && (fused_cycle_alloc_budget(::oneAPIBackend) = 112 * 1024)
+ONEAPI_LOADED && (fused_cycle_alloc_budget(::oneAPIBackend) = 224 * 1024)
