@@ -217,6 +217,11 @@ end
             k_sds(y) = (y[1] = 1.0; SDS.device_fence(y); y[2] = 2.0; nothing)
             k_agent(y) = (y[1] = 1.0; AMDGPU.UnsafeAtomics.fence(AMDGPU.UnsafeAtomics.seq_cst, AMDGPU.syncscope_agent);
                           y[2] = 2.0; nothing)
+            # target-independent: the LLVM IR carries the agent-scope fence, not the scope-less (system) one of
+            # `Threads.atomic_fence()`; the instruction count below only differs on gfx90a and later
+            ir = (io = IOBuffer(); AMDGPU.@device_code_llvm io = io @roc launch = false k_sds(A); String(take!(io)))
+            @test occursin(r"fence syncscope\(\"agent\"\) seq_cst", ir)
+            @test !occursin(r"fence seq_cst", ir)
             @test count_cache_ops(isa_of(k_sds)) == count_cache_ops(isa_of(k_agent))
         end
     end

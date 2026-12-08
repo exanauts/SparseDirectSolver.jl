@@ -126,7 +126,9 @@ arguments `A`, whose type selects the backend's fence. The default is
 `Threads.atomic_fence()` (a sequentially consistent fence without a scope, which
 NVPTX lowers to the system-scope `fence.sc.sys`); the CUDA extension uses the
 gpu-scope `threadfence()` (`fence.sc.gpu`), which is what the counters need since
-no host or peer device reads them while a kernel runs (#154).
+no host or peer device reads them while a kernel runs (#154), and the AMDGPU
+extension the agent-scope seq_cst fence, as the system scope also writes back and
+invalidates L2 on gfx90a and later (#209).
 """
 @inline device_fence(::Any) = Threads.atomic_fence()
 
