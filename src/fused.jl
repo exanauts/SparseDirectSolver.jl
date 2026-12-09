@@ -1579,6 +1579,7 @@ end
 # to `d` and `pivot_kind`, so that the solve sees the stock layout of a factor with 2×2 pivots.
 const STATIC_2X2 = Ref(true)            # consume the pairs of the matching as 2×2 pivots
 const P2_ACTIVE = Ref(false)            # the factor of the last plan has 2×2 blocks (diagonal step)
+const PAIRS_MODE = Ref(:auto)            # :auto (pairs only with a job-5 matching), :default, :all, :none
 
 # thread 1: the rotation of the pair starting at column j, into rotl (c, s); (1, 0) when j starts no pair
 @inline function _front_ldl_rot1!(sh, st, rotl, j, v, li, front_ncols, g0, p2flag)
@@ -3327,7 +3328,9 @@ end
 # ordering, as on the stock pipeline of `KKTSolver`); evaluated at every analysis
 function _fused_pairs!(F::FusedSolver)
     F.ldl || return F
-    SDS.setparam!(F.inner, "pivot_pairs", SDS.matching_job(F.inner.options.matching_alg) == 5 ? "default" : "none")
+    mode = PAIRS_MODE[] === :auto ? (SDS.matching_job(F.inner.options.matching_alg) == 5 ? "default" : "none") :
+                                    String(PAIRS_MODE[])
+    SDS.setparam!(F.inner, "pivot_pairs", mode)
     return F
 end
 
@@ -3346,7 +3349,9 @@ end
 # STAGE_REORDERED and its inner DirectSolver analyzed (`KKTSolver`'s fallback to the stock pipeline)
 function _fused_symbolic!(F::FusedSolver{T}; strict::Bool = true) where {T}
     s = F.inner
+    t0 = time()
     SDS.execute!("symbolic_factorization", s, nothing, nothing; asynchronous = false)
+    t0 = _tic!(:inner_symbolic, t0)
     if !fused_solve_feasible(s)
         strict && throw(_no_narrow_entry_error())
         return false
@@ -3355,7 +3360,9 @@ function _fused_symbolic!(F::FusedSolver{T}; strict::Bool = true) where {T}
     x = KA.zeros(s.backend, T, n)
     b = KA.zeros(s.backend, T, n)
     SDS.execute!("factorization", s, x, b; asynchronous = false)
+    KA.synchronize(s.backend); t0 = _tic!(:stock_factorization, t0)
     SDS.execute!("solve", s, x, b; asynchronous = false)   # allocates the solve workspace
+    KA.synchronize(s.backend); t0 = _tic!(:stock_solve, t0)
     t = F.tuning
     merged = t.wides === :merged
     # LDL wide fronts are always factored in-kernel (the no-pivot LDLᵀ of the fused
@@ -3372,9 +3379,11 @@ function _fused_symbolic!(F::FusedSolver{T}; strict::Bool = true) where {T}
     pivot = F.ldl && s.options.pivot_type == SDS.PIVOT_DIAGONAL
     fp = build_fused_plan(s; ldl = F.ldl, inkernel_wides = inkernel, merge_segments = merged,
                           wides_potrf = false, wgf = t.workgroup, scap = t.spin_cap, host_min, pivot)
+    t0 = _tic!(:fused_plan, t0)
     # the solve plan (the one of solve_alg = "algo1"): the inverses and one merged dependency-counter
     # sweep over the whole tree; with pivoting the sweeps apply the pivot order of the factor
     fs = fused_solve_plan(s; workgroup = t.solve_workgroup, graph = _graph_solve_ok(F))
+    t0 = _tic!(:fused_solve_plan, t0)
     set_pivoted!(fs, pivot)
     # the refinement workspace (residual map, residual, copy of the right-hand side) when the solve refines; the
     # stock solve above has allocated it then, `_refinement!` only returns it
@@ -3508,10 +3517,18 @@ end
 # when the fused solve has no plan entry to start from (a matrix without a front of width <= MW), decided on the
 # symbolic analysis before the stock factorization and the fused plans; the inner DirectSolver is then analyzed
 # (with the options of the fused pipeline) and `F` cannot factorize. Every other error raises as in "analysis"
+const ANALYSIS_TIMES = Dict{Symbol, Float64}()     # wall seconds of the last analysis, by step (diagnostic)
+_tic!(name::Symbol, t0) = (ANALYSIS_TIMES[name] = get(ANALYSIS_TIMES, name, 0.0) + (time() - t0); time())
+
 function _try_analysis!(F::FusedSolver)
+    empty!(ANALYSIS_TIMES)
+    t0 = time()
     _fused_reorder!(F)
+    KA.synchronize(F.inner.backend)
+    t0 = _tic!(:reorder, t0)
     ok = _fused_symbolic!(F; strict = false)
     KA.synchronize(F.inner.backend)
+    _tic!(:symbolic_total, t0)
     return ok
 end
 
