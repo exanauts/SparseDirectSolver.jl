@@ -137,6 +137,8 @@ end
 # `stops[t]` hold the placed blocks live in step `t`, sorted; they never overlap
 # within a step, so both vectors are sorted and one binary search finds the
 # first block of a step that could collide with `off:(off + len - 1)`.
+const LAYOUT_OFFLINE_MAX = Ref(50_000)
+
 function _place_offline!(cb_ptr, cb_len, cb_first, cb_last, order, nsteps)
     starts = [Int[] for _ in 0:nsteps]
     stops = [Int[] for _ in 0:nsteps]
@@ -280,11 +282,15 @@ function build_layout(sp::SupernodePartition, sc::Schedule; ldlt::Bool = false)
     _place_sweep!(cb_ptr, cb_len, cb_last, produced, sc.nsteps)
     best = _high_water(cb_ptr, cb_len, ids)
     lifetime(s) = cb_last[s] - cb_first[s] + 1
-    for order in (sort(ids; by = s -> (-cb_len[s], cb_first[s], s)),
-                  sort(ids; by = s -> (-cb_len[s] * lifetime(s), s)))
-        trial = _place_offline!(zeros(Int, ns), cb_len, cb_first, cb_last, order, sc.nsteps)
-        hw = _high_water(trial, cb_len, ids)
-        hw < best && (best = hw; cb_ptr = trial)
+    # the offline placements insert every block into sorted per-step lists, which is quadratic in the
+    # blocks of a step: above LAYOUT_OFFLINE_MAX blocks the first fit of the sweep is kept
+    if length(ids) <= LAYOUT_OFFLINE_MAX[]
+        for order in (sort(ids; by = s -> (-cb_len[s], cb_first[s], s)),
+                      sort(ids; by = s -> (-cb_len[s] * lifetime(s), s)))
+            trial = _place_offline!(zeros(Int, ns), cb_len, cb_first, cb_last, order, sc.nsteps)
+            hw = _high_water(trial, cb_len, ids)
+            hw < best && (best = hw; cb_ptr = trial)
+        end
     end
     # last entry in use per step
     step_top = zeros(Int, sc.nsteps + 1)

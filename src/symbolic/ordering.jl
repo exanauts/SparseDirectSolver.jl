@@ -298,8 +298,14 @@ function compute_ordering(P::SymmetricPattern, opts::Options; T::Type = Float64,
     function order_on(a)
         search && return _pair_ordering(P, a, opts, candidates)
         isempty(fixed_pairs) && return (a, _ordering_perm(P, a, opts), fixed_pairs, 0)
+        t0 = time()
         Pc, gptr, members = compressed_pattern(P, fixed_pairs)
-        return (a, expand_permutation(_ordering_perm(Pc, a, opts), gptr, members), fixed_pairs, 0)
+        t0 = _rtic!(:ord_compress, t0)
+        pc = _ordering_perm(Pc, a, opts)
+        t0 = _rtic!(:ord_nd, t0)
+        pe = expand_permutation(pc, gptr, members)
+        _rtic!(:ord_expand, t0)
+        return (a, pe, fixed_pairs, 0)
     end
     if requested === :user
         opts.user_perm === nothing && throw(InvalidValueError("alg = :user needs opts.user_perm"))
@@ -313,9 +319,12 @@ function compute_ordering(P::SymmetricPattern, opts::Options; T::Type = Float64,
     hints = Tuple{Vector{Int}, Vector{Int}, Vector{Int}}[]
     best = 0
     best_zeros = 0                                 # structurally zero pivots the pair search left in `best`
+    t0 = time()
     Q = search ? nothing : pair_pattern(P, perms[1][3])   # the fixed pairs are shared by all algorithms
+    t0 = _rtic!(:ord_pair_pattern, t0)
     for (k, (a, perm, prs, _)) in enumerate(perms)
         e = evaluate_ordering(search ? pair_pattern(P, prs) : Q, perm; T, level_flops, amalgamation = _amalgamation(opts))
+        t0 = _rtic!(:ord_evaluate, t0)
         push!(evaluated, (alg = a, nnz_L = e.nnz_L, flops = e.flops, nlevels = e.nlevels, sdepth = e.sdepth,
                           nsupernodes = e.nsupernodes, cost = e.cost))
         push!(hints, (e.parent, e.post, e.counts))

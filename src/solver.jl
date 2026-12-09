@@ -535,22 +535,160 @@ end
 _device_backend(solver::DirectSolver) =
     solver.backend isa KernelAbstractions.CPU ? nothing : solver.backend
 
+# Pairs for static 2×2 pivots without a weighted matching. A row is weak when its diagonal is absent or
+# at most `tau` times its largest off-diagonal entry. The edges with a weak endpoint are taken in the
+# order of decreasing weight |a_ij| / sqrt(max_i max_j), and an edge becomes a pair when both of its
+# endpoints are still free. `rp`, `cv` are 1-based CSR arrays (any triangle or the full matrix).
+const GREEDY_PAIRS = Ref(false)
+const GREEDY_PAIR_TAU = Ref(1.0e-6)
+const GREEDY_PAIR_THETA = Ref(0.1)
+
+function greedy_pairs(rp::AbstractVector{<:Integer}, cv::AbstractVector{<:Integer}, vals::AbstractVector, n::Integer;
+                      tau::Real = GREEDY_PAIR_TAU[], theta::Real = GREEDY_PAIR_THETA[])
+    d = zeros(Float64, n)
+    rmax = zeros(Float64, n)
+    for i in 1:n, q in rp[i]:(rp[i + 1] - 1)
+        j = Int(cv[q])
+        a = Float64(abs(vals[q]))
+        if i == j
+            d[i] += a
+        else
+            a > rmax[i] && (rmax[i] = a)
+            a > rmax[j] && (rmax[j] = a)
+        end
+    end
+    weak = [d[i] <= tau * rmax[i] for i in 1:n]
+    # adjacency of the weak rows to the other rows (both orientations of every stored entry), heaviest first
+    cnt = zeros(Int, n + 1)
+    for i in 1:n, q in rp[i]:(rp[i + 1] - 1)
+        j = Int(cv[q])
+        i == j && continue
+        iszero(vals[q]) && continue
+        weak[i] && !weak[j] && (cnt[i + 1] += 1)
+        weak[j] && !weak[i] && (cnt[j + 1] += 1)
+    end
+    ptr = cumsum(cnt) .+ 1
+    adj = Vector{Int}(undef, ptr[end] - 1)
+    wgt = Vector{Float64}(undef, ptr[end] - 1)
+    pos = copy(ptr)
+    for i in 1:n, q in rp[i]:(rp[i + 1] - 1)
+        j = Int(cv[q])
+        i == j && continue
+        a = Float64(abs(vals[q]))
+        iszero(a) && continue
+        if weak[i] && !weak[j]
+            adj[pos[i]] = j; wgt[pos[i]] = a; pos[i] += 1
+        end
+        if weak[j] && !weak[i]
+            adj[pos[j]] = i; wgt[pos[j]] = a; pos[j] += 1
+        end
+    end
+    for i in 1:n
+        r = ptr[i]:(ptr[i + 1] - 1)
+        length(r) > 1 || continue
+        o = sortperm(view(wgt, r); rev = true)
+        adj[r] = adj[r][o]
+        wgt[r] = wgt[r][o]
+    end
+    # maximum matching of the weak rows by augmenting paths (depth-first, heaviest edges first): first on the
+    # edges of at least `theta` times the row's largest entry, then on all of them for the rows left over
+    mate = zeros(Int, n)                      # partner of a row, 0 when free
+    seen = zeros(Int, n)
+    stack = Int[]; edge = Int[]
+    weakrows = sort!([i for i in 1:n if weak[i] && ptr[i + 1] > ptr[i]]; by = i -> -rmax[i])
+    stamp = 0
+    for thr in (Float64(theta), 0.0)
+        for u0 in weakrows
+            mate[u0] != 0 && continue
+            stamp += 1
+            empty!(stack); empty!(edge)
+            push!(stack, u0); push!(edge, ptr[u0])
+            found = 0
+            while !isempty(stack)
+                u = stack[end]
+                e = edge[end]
+                advanced = false
+                while e < ptr[u + 1]
+                    v = adj[e]
+                    e += 1
+                    wgt[e - 1] >= thr * rmax[u] || break       # sorted: the rest of the row is lighter
+                    seen[v] == stamp && continue
+                    seen[v] = stamp
+                    edge[end] = e
+                    if mate[v] == 0
+                        found = v
+                    else
+                        push!(stack, mate[v]); push!(edge, ptr[mate[v]])
+                    end
+                    advanced = true
+                    break
+                end
+                found != 0 && break
+                if !advanced
+                    pop!(stack); pop!(edge)
+                end
+            end
+            if found != 0
+                # the path alternates stack[k] (weak) -> adj[edge[k] - 1]; flip it from the free end
+                v = found
+                for k in length(stack):-1:1
+                    u = stack[k]
+                    w = mate[u]                # the partner u gives up (0 for the root)
+                    mate[u] = v
+                    mate[v] = u
+                    v = w
+                end
+            end
+        end
+    end
+    pairs = Tuple{Int, Int}[]
+    for i in 1:n
+        weak[i] && mate[i] != 0 && push!(pairs, minmax(i, mate[i]))
+    end
+    sort!(pairs; by = last)
+    return pairs
+end
+
+const REORDER_TIMES = Dict{Symbol, Float64}()     # wall seconds of the last reordering, by step (diagnostic)
+_rtic!(name::Symbol, t0) = (REORDER_TIMES[name] = get(REORDER_TIMES, name, 0.0) + (time() - t0); time())
+
 function _reorder!(solver::DirectSolver{T}) where {T}
     _check_analysis_supported(solver)
     _poll_interrupt(solver.options.user_host_interrupt)
     tic = time_ns()
+    empty!(REORDER_TIMES); t0 = time()
     A = solver.A
     solver.host_rowptr = Array(A.rowptr)
     solver.host_colval = Array(A.colval)
+    t0 = _rtic!(:host_copy, t0)
+    greedy = GREEDY_PAIRS[] && solver.options.user_perm === nothing && solver.options.schur_mode != 1 &&
+             _pairs_structure(_structure(solver.structure))
+    if greedy
+        # 2×2 pivot pairs from a heavy-edge matching of the rows with a weak diagonal: no MC64, no scaling
+        solver.host_matching = nothing
+        solver.analysis_colval = solver.host_colval
+        P = SymmetricPattern(solver.host_rowptr, solver.analysis_colval, A.nrows, solver.structure;
+                             view = _stored_view(solver), index = A.index, device = _device_backend(solver))
+        solver.host_pattern = P
+        t0 = _rtic!(:pattern, t0)
+        rp, cv = _host_pattern(solver.host_rowptr, solver.host_colval, A.nrows, A.index)
+        pairs = greedy_pairs(rp, cv, Array(_first_member(A)), A.nrows)
+        t0 = _rtic!(:greedy_pairs, t0)
+        solver.ordering = compute_ordering(P, solver.options; T, pairs)
+        t0 = _rtic!(:compute_ordering, t0)
+        solver.schur = nothing
+    else
     # matching and scaling (from the values of the first batch member); "G": the analysis runs on (Dr A Dc)[:, q]
     m = compute_matching(solver.host_rowptr, solver.host_colval, _first_member(A), A.nrows, solver.structure,
                          solver.options; view = _stored_view(solver), index = A.index)
     solver.host_matching = m
+    t0 = _rtic!(:matching, t0)
     solver.analysis_colval = m === nothing || m.symmetric ? solver.host_colval :
                              matched_colval(m, solver.host_colval, A.index)
     P = SymmetricPattern(solver.host_rowptr, solver.analysis_colval, A.nrows, solver.structure;
                          view = _stored_view(solver), index = A.index, device = _device_backend(solver))
     solver.host_pattern = P                 # reused by _symbolic! (same arrays, same analysis)
+    t0 = _rtic!(:pattern, t0)
     if solver.options.schur_mode == 1
         # Schur complement mode: the Schur rows and columns last, no 2×2 pivot pairs
         flags = schur_flags(solver.options.user_schur_indices, A.nrows)
@@ -563,14 +701,19 @@ function _reorder!(solver::DirectSolver{T}) where {T}
         pairs = pairs_enabled(solver.structure, solver.options) ?
                 matching_pairs(m, solver.host_rowptr, solver.host_colval, _first_member(A), A.nrows, solver.structure,
                                solver.options; view = _stored_view(solver), index = A.index) : Tuple{Int, Int}[]
+        t0 = _rtic!(:matching_pairs, t0)
         solver.ordering = compute_ordering(P, solver.options; T, pairs)
+        t0 = _rtic!(:compute_ordering, t0)
         solver.schur = nothing
     else
         # 2×2 pivot pairs ("S"/"H"): the only host copy of the values, at analysis (of the first batch member)
         pp = analysis_pairs(P, solver.host_rowptr, solver.host_colval, _first_member(A), A.nrows, solver.structure,
                             solver.options; view = _stored_view(solver), index = A.index)
+        t0 = _rtic!(:analysis_pairs, t0)
         solver.ordering = compute_ordering(P, solver.options; T, pp.pairs, pp.candidates)
+        t0 = _rtic!(:compute_ordering, t0)
         solver.schur = nothing
+    end
     end
     solver.host_symbolic = solver.symbolic = solver.numeric = solver.workspace = solver.refinement = nothing
     solver.matching = solver.fsolve = nothing

@@ -1579,6 +1579,7 @@ end
 # to `d` and `pivot_kind`, so that the solve sees the stock layout of a factor with 2×2 pivots.
 const STATIC_2X2 = Ref(true)            # consume the pairs of the matching as 2×2 pivots
 const P2_ACTIVE = Ref(false)            # the factor of the last plan has 2×2 blocks (diagonal step)
+const BK = Ref(false)                    # the pivoted fused plan (pivot_type = 'D') runs Bunch–Kaufman instead
 const PAIRS_MODE = Ref(:auto)            # :auto (pairs only with a job-5 matching), :default, :all, :none
 
 # thread 1: the rotation of the pair starting at column j, into rotl (c, s); (1, 0) when j starts no pair
@@ -1645,6 +1646,106 @@ end
         end
     end
     return nothing
+end
+
+# the Jacobi rotation (c, s) that diagonalizes [a b; b c2]: with J = [c s; -s c], Jᵀ [a b; b c2] J is
+# diag(a - t b, c2 + t b), t = s / c
+@inline function _jacobi(a::R, b::R, c2::R) where {R}
+    (iszero(b) || !isfinite(a) || !isfinite(b) || !isfinite(c2)) && return one(R), zero(R)
+    tau = (c2 - a) / (2 * b)
+    t = (tau >= zero(R) ? one(R) : -one(R)) / (abs(tau) + sqrt(one(R) + tau * tau))
+    cs = one(R) / sqrt(one(R) + t * t)
+    return cs, t * cs
+end
+
+# Bunch–Kaufman in the pivoted narrow panels: the panel is factored with the stock pivot steps (1×1 and
+# 2×2 pivots, D and pivot_kind in the stock layout). The consumers of the panel (the SYRK into the
+# contribution block and the TILE roles) only know 1×1 pivots, so for every 2×2 block the two columns
+# of L below F₁₁ are rotated to the eigenvectors of the block and its two eigenvalues take the place of
+# the diagonal of D: L₂₁ D L₂₁ᵀ is unchanged. `p2_convert_bk_kernel!` undoes it after the factorization.
+# Phase 1: the columns of the panel below F₁₁, and the rotations into p2rot.
+@inline function _front_bk_rot!(factor, d, pivot_kind, p2rot, v, li, front_ptr, front_nrows, front_ncols, g0,
+                                ::Val{WG}) where {WG}
+    @inbounds begin
+        w = Int(front_ncols[v]); f = Int(front_nrows[v]); p0 = Int(front_ptr[v])
+        n = length(d) >> 1
+        for j in 1:w
+            cs = one(eltype(p2rot)); sn = zero(eltype(p2rot))
+            if j < w && pivot_kind[g0 + j] == SDS.PIVOT_KIND_2X2_FIRST
+                cs, sn = _jacobi(real(d[g0 + j]), real(d[n + g0 + j]), real(d[g0 + j + 1]))
+                if !iszero(sn)
+                    for i in (w + li):WG:f
+                        ia = p0 + (j - 1) * f + i - 1
+                        ib = ia + f
+                        x = factor[ia]; y = factor[ib]
+                        factor[ia] = cs * x - sn * y
+                        factor[ib] = sn * x + cs * y
+                    end
+                end
+            end
+            if li == 1                               # every column: a refactorization may move the blocks
+                p2rot[2 * (g0 + j) - 1] = cs
+                p2rot[2 * (g0 + j)] = sn
+            end
+        end
+    end
+    return nothing
+end
+
+# Phase 2: the eigenvalues into d and the diagonal slots of sh
+@inline function _front_bk_diag!(sh, d, pivot_kind, p2rot, v, li, front_ncols, g0, ::Val{WG}) where {WG}
+    @inbounds begin
+        w = Int(front_ncols[v])
+        n = length(d) >> 1
+        for j in li:WG:(w - 1)
+            sn = p2rot[2 * (g0 + j)]
+            if pivot_kind[g0 + j] == SDS.PIVOT_KIND_2X2_FIRST && !iszero(sn)
+                t = sn / p2rot[2 * (g0 + j) - 1]
+                a = d[g0 + j]; b = d[n + g0 + j]; c2 = d[g0 + j + 1]
+                d[g0 + j] = a - t * b
+                d[g0 + j + 1] = c2 + t * b
+                sh[SDS._packed(j, j, 64)] = a - t * b
+                sh[SDS._packed(j + 1, j + 1, 64)] = c2 + t * b
+            end
+        end
+    end
+    return nothing
+end
+
+# after the factorization: the columns of L below F₁₁ back to the basis of the 2×2 blocks, the blocks back into d
+@kernel function p2_convert_bk_kernel!(factor, d, @Const(pivot_kind), @Const(p2rot), @Const(fronts),
+                                       @Const(super_ptr), @Const(front_ptr), @Const(front_nrows),
+                                       @Const(front_ncols), n, ::Val{WG}) where {WG}
+    li = @index(Local, Linear)
+    G = @index(Group, Linear)
+    @inbounds begin
+        v = Int(fronts[G])
+        w = Int(front_ncols[v]); f = Int(front_nrows[v]); p0 = Int(front_ptr[v]); g0 = Int(super_ptr[v]) - 1
+        for i in (w + li):WG:f
+            for j in 1:(w - 1)
+                sn = p2rot[2 * (g0 + j)]
+                if !iszero(sn)
+                    cs = p2rot[2 * (g0 + j) - 1]
+                    ia = p0 + (j - 1) * f + i - 1
+                    ib = ia + f
+                    x = factor[ia]; y = factor[ib]
+                    factor[ia] = cs * x + sn * y
+                    factor[ib] = cs * y - sn * x
+                end
+            end
+        end
+        @synchronize
+        for j in li:WG:(w - 1)
+            sn = p2rot[2 * (g0 + j)]
+            if !iszero(sn)
+                cs = p2rot[2 * (g0 + j) - 1]
+                l1 = d[g0 + j]; l2 = d[g0 + j + 1]
+                d[g0 + j] = cs * cs * l1 + sn * sn * l2
+                d[g0 + j + 1] = sn * sn * l1 + cs * cs * l2
+                d[n + g0 + j] = cs * sn * (l2 - l1)
+            end
+        end
+    end
 end
 
 # after the factorization: rotate the panels of the fronts in `fronts` back to the basis of the matrix
@@ -1894,6 +1995,15 @@ end
                     li == 1 && SDS._lt_decide1!((sh, factor), ctl, lpv, red, redi, d, pivot_kind, gpiv, psgo, gperm,
                                                 aux, prm, Val(WG), Val(64), Val(true))
                     @synchronize
+                    if ctl[SDS._LT_PHASE] == 2              # Bunch–Kaufman: the column of the largest off-diagonal entry
+                        SDS._lt_pass2!((sh, factor), ctl, red, redi, li, Val(WG), prm, Val(64))
+                        @synchronize
+                        SDS._lt_stage1!(red, redi, ctl, li, Val(WG), Val(2))
+                        @synchronize
+                        li == 1 && SDS._lt_decide2!((sh, factor), ctl, lpv, red, redi, d, pivot_kind, gpiv, psgo,
+                                                    gperm, aux, prm, Val(WG), Val(64), Val(true))
+                        @synchronize
+                    end
                     if ctl[SDS._LT_PHASE] == 3              # the fallback scan (uniform over the workgroup)
                         SDS._lt_pass3!((sh, factor), ctl, red, redi, li, Val(WG), aux, prm, Val(64))
                         @synchronize
@@ -1912,6 +2022,12 @@ end
                 @synchronize
                 SDS._lt_stage!(sh, factor, ctl, li, Val(64), Val(WG), false)
                 li == 1 && (st[1] = Int32(ctl[SDS._ST_STATUS]))    # the failed assembled column, as stock
+                if P2
+                    @synchronize
+                    _front_bk_rot!(factor, d, pivot_kind, p2rot, v, li, front_ptr, front_nrows, front_ncols, g0, Val(WG))
+                    @synchronize
+                    _front_bk_diag!(sh, d, pivot_kind, p2rot, v, li, front_ncols, g0, Val(WG))
+                end
             else
                 for j in 1:w
                     if LDL && P2
@@ -2598,7 +2714,7 @@ function build_fused_plan(s; ldl::Bool = false, inkernel_wides::Union{Nothing, B
     RT = real(T)
     psgo = pivot ? (ps === nothing ? KA.zeros(backend, Int8, max(S.n, 1)) : _dvec(backend, Int8.(ps))) :
                    KA.zeros(backend, Int8, 1)
-    prm = SDS._LDLTDevice{RT, true}(pivot ? SDS._LT_PIVOT_DIAGONAL : SDS._LT_PIVOT_NONE,
+    prm = SDS._LDLTDevice{RT, true}(pivot ? (BK[] ? SDS._LT_PIVOT_BK : SDS._LT_PIVOT_DIAGONAL) : SDS._LT_PIVOT_NONE,
                                      RT(s.options.pivot_threshold), RT(pivot_eps), false)
     nodes = S.schedule.group_nodes
     rows_h = S.schedule.rows
@@ -2869,6 +2985,13 @@ function build_fused_plan(s; ldl::Bool = false, inkernel_wides::Union{Nothing, B
             any2 && push!(p2fronts_h, Int32(v))
         end
     end
+    p2bk = ldl && pivot && BK[]
+    if p2bk                                          # any narrow front of the fused kernel may take 2×2 pivots
+        for v in 1:ns
+            (covered[v] || width_h[v] > 64 || width_h[v] < 2) && continue
+            push!(p2fronts_h, Int32(v))
+        end
+    end
     p2 = !isempty(p2fronts_h)
     P2_ACTIVE[] = p2
     SDS._log(SDS.LOG_DEBUG, () -> "fused plan: $(count(==(1), p2flag_h)) static 2x2 pivots in $(length(p2fronts_h)) fronts")
@@ -2922,7 +3045,7 @@ function build_fused_plan(s; ldl::Bool = false, inkernel_wides::Union{Nothing, B
             # pivot_sign); `pivv` the kernel's compile-time switch
             piv = pivot, pivv = Val(pivot), prm, psgo,
             # static 2×2 pivots on the pairs of the matching
-            p2, p2v = Val(p2), p2flag = _dvec(backend, p2flag_h), p2fronts = _dvec(backend, p2fronts_h),
+            p2, p2bk, p2v = Val(p2), p2flag = _dvec(backend, p2flag_h), p2fronts = _dvec(backend, p2fronts_h),
             p2rot = KA.zeros(backend, RT, p2 ? 2 * S.n : 2), dlam = KA.zeros(backend, T, p2 ? S.n : 1))
 end
 
@@ -3011,7 +3134,11 @@ function refact_fused_launches!(s, nzval, fp)
             signal_kernel!(backend, 32)(fp.cbd, fp.arrived, S.snparent, v; ndrange = 32)
         end
     end
-    if fp.p2
+    if fp.p2 && fp.p2bk
+        p2_convert_bk_kernel!(backend, WGF)(N.factor, N.d, N.pivot_kind, fp.p2rot, fp.p2fronts, S.super_ptr,
+                                            S.front_ptr, S.front_nrows, S.front_ncols, S.n, Val(WGF);
+                                            ndrange = WGF * length(fp.p2fronts))
+    elseif fp.p2
         # the pivots of the rotated pairs are the eigenvalues of their blocks: kept for the inertia
         copyto!(fp.dlam, 1, N.d, 1, S.n)
         p2_convert_kernel!(backend, WGF)(N.factor, N.d, N.pivot_kind, fp.p2rot, fp.p2fronts, S.super_ptr,
@@ -3621,6 +3748,29 @@ function SDS.getparam(F::FusedSolver{T, INT}, name::AbstractString) where {T, IN
         # the replaced static pivots (#194), counted on the device at the phase boundary like the inertia
         name == "npivots" &&
             return INT(count(==(SDS.PIVOT_KIND_PERTURBED), view(F.inner.numeric.pivot_kind, 1:size(F, 1))))
+        if F.fp.p2bk
+            # 2×2 blocks in the stock layout: one host read of D and the pivot kinds
+            n = size(F, 1)
+            dh = Array(F.inner.numeric.d)
+            kh = Array(view(F.inner.numeric.pivot_kind, 1:n))
+            npos = 0; nneg = 0
+            for k in 1:n
+                if kh[k] == SDS.PIVOT_KIND_2X2_FIRST
+                    a, b, c2 = dh[k], dh[n + k], dh[k + 1]
+                    det = a * c2 - b * b
+                    if det < 0
+                        npos += 1; nneg += 1
+                    elseif a + c2 > 0
+                        npos += 2
+                    else
+                        nneg += 2
+                    end
+                elseif kh[k] != SDS.PIVOT_KIND_2X2_SECOND
+                    dh[k] > 0 ? (npos += 1) : dh[k] < 0 ? (nneg += 1) : nothing
+                end
+            end
+            return (INT(npos), INT(nneg))
+        end
         d = F.fp.p2 ? F.fp.dlam : view(F.inner.numeric.d, 1:size(F, 1))
         return (INT(count(>(zero(T)), d)), INT(count(<(zero(T)), d)))
     end
