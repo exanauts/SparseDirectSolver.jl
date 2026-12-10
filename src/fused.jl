@@ -1023,7 +1023,19 @@ end
 # the sweeps of `algo2_solve!` on the solve workspace `Y` (the permuted right-hand side in,
 # the permuted solution out): the part a CUDA graph replays (T34). The three parts are the
 # solve sub-phases of `solve_alg = "algo1"` ("solve_fwd", "solve_diag", "solve_bwd", T36)
+const SOLVE_PROF = Ref(false)            # synchronize between the sweeps of a solve and accumulate their times
+const SOLVE_TIMES = zeros(6)             # seconds: forward, diagonal, backward; [4] counts the solves; [5], [6] the
+                                         # dependency-counter segments of the forward and the backward sweep
 function algo2_sweeps!(s, inv11, inv_ptr, fz, det::Bool = false, piv::Bool = false)
+    if SOLVE_PROF[]
+        be = KA.get_backend(s.workspace.Y)
+        KA.synchronize(be); t0 = time()
+        algo2_forward!(s, inv11, inv_ptr, fz, det, piv); KA.synchronize(be); t1 = time()
+        algo2_diagonal!(s, piv); KA.synchronize(be); t2 = time()
+        algo2_backward!(s, inv11, inv_ptr, fz, piv); KA.synchronize(be); t3 = time()
+        SOLVE_TIMES[1] += t1 - t0; SOLVE_TIMES[2] += t2 - t1; SOLVE_TIMES[3] += t3 - t2; SOLVE_TIMES[4] += 1
+        return nothing
+    end
     algo2_forward!(s, inv11, inv_ptr, fz, det, piv)
     algo2_diagonal!(s, piv)
     algo2_backward!(s, inv11, inv_ptr, fz, piv)
@@ -1084,7 +1096,13 @@ function _algo2_forward!(s, inv11, inv_ptr, fz, det::Bool, pvv::Val)
         while k < fzk.i1
             fwd_entry(k); k += 1
         end
-        run_fused!(fzk, wg, Yv, s, inv11, inv_ptr, backend, det, pvv)
+        if SOLVE_PROF[]
+            KA.synchronize(backend); t0 = time()
+            run_fused!(fzk, wg, Yv, s, inv11, inv_ptr, backend, det, pvv)
+            KA.synchronize(backend); SOLVE_TIMES[5] += time() - t0
+        else
+            run_fused!(fzk, wg, Yv, s, inv11, inv_ptr, backend, det, pvv)
+        end
         k = fzk.i2 + 1
     end
     while k <= length(plan.kind)
@@ -1148,7 +1166,13 @@ function _algo2_backward!(s, inv11, inv_ptr, fz, pvv::Val)
         while k > fzk.i2
             bwd_entry(k); k -= 1
         end
-        run_fused_bwd!(fzk, wg, Yv, s, inv11, inv_ptr, backend, pvv)
+        if SOLVE_PROF[]
+            KA.synchronize(backend); t0 = time()
+            run_fused_bwd!(fzk, wg, Yv, s, inv11, inv_ptr, backend, pvv)
+            KA.synchronize(backend); SOLVE_TIMES[6] += time() - t0
+        else
+            run_fused_bwd!(fzk, wg, Yv, s, inv11, inv_ptr, backend, pvv)
+        end
         k = fzk.i1 - 1
     end
     while k >= 1
@@ -1580,7 +1604,9 @@ end
 const STATIC_2X2 = Ref(true)            # consume the pairs of the matching as 2×2 pivots
 const P2_ACTIVE = Ref(false)            # the factor of the last plan has 2×2 blocks (diagonal step)
 const BK = Ref(false)                    # the pivoted fused plan (pivot_type = 'D') runs Bunch–Kaufman instead
-const PAIRS_MODE = Ref(:auto)            # :auto (pairs only with a job-5 matching), :default, :all, :none
+const PAIRS_MODE = Ref(:auto)
+const FACT_PROF = Ref(false)             # synchronize between the stages of a refactorization and record them
+const FACT_TIMES = zeros(3)              # seconds: subtrees, fused kernel + host fronts, conversion + inverse            # :auto (pairs only with a job-5 matching), :default, :all, :none
 
 # thread 1: the rotation of the pair starting at column j, into rotl (c, s); (1, 0) when j starts no pair
 @inline function _front_ldl_rot1!(sh, st, rotl, j, v, li, front_ncols, g0, p2flag)
@@ -3103,6 +3129,7 @@ function refact_fused_launches!(s, nzval, fp)
             end
         end
     end
+    FACT_PROF[] && (KA.synchronize(backend); FACT_TIMES[1] = time())
     fill!(fp.pcb, zero(eltype(fp.pcb)))
     isempty(fp.czero) ||                               # zero + scatter A into every C-group front (panel only)
         czero_scatter_kernel!(backend, WGF)(N.factor, nzval, S.amap, S.amap_ptr, S.amap_src, fp.czero, S.front_ptr,
@@ -3134,6 +3161,7 @@ function refact_fused_launches!(s, nzval, fp)
             signal_kernel!(backend, 32)(fp.cbd, fp.arrived, S.snparent, v; ndrange = 32)
         end
     end
+    FACT_PROF[] && (KA.synchronize(backend); FACT_TIMES[2] = time())
     if fp.p2 && fp.p2bk
         p2_convert_bk_kernel!(backend, WGF)(N.factor, N.d, N.pivot_kind, fp.p2rot, fp.p2fronts, S.super_ptr,
                                             S.front_ptr, S.front_nrows, S.front_ncols, S.n, Val(WGF);
