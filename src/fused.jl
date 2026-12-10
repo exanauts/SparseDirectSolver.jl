@@ -972,6 +972,17 @@ function run_fused!(fz, wg, Yv, s, inv11, inv_ptr, backend, det::Bool = false, p
     args = (Yv, N.factor, inv11, inv_ptr, fz.flist, fz.slist, fz.nsub, S.subtree_ptr, S.subtree_nodes, S.snparent,
             fz.arrived, fz.nchild, S.super_ptr, S.rowptr, S.rowval, S.front_ptr, S.front_nrows, S.front_ncols, Uv,
             S.child_ptr, S.child_list, S.relind_ptr, S.relind)
+    swg = SOLVE_SUB_WG[]
+    if swg > 0 && !det && fz.nsub > 0 && fz.nfused > 0
+        # the subtrees wait for nothing: their own launch, then the fronts, whose counters they have signalled
+        SOLVE_PROF[] && (KA.synchronize(backend); t0 = time())
+        fwd2_kernel!(backend, swg)(args..., Val(swg), Val(false), N.piv, pvv; ndrange = swg * fz.nsub)
+        SOLVE_PROF[] && (KA.synchronize(backend); SOLVE_TIMES[7] += time() - t0)   # [7]: the subtrees, forward
+        k(Yv, N.factor, inv11, inv_ptr, fz.flist, fz.slist, 0, S.subtree_ptr, S.subtree_nodes, S.snparent,
+          fz.arrived, fz.nchild, S.super_ptr, S.rowptr, S.rowval, S.front_ptr, S.front_nrows, S.front_ncols, Uv,
+          S.child_ptr, S.child_list, S.relind_ptr, S.relind, Val(wg), Val(false), N.piv, pvv; ndrange = wg * fz.nfused)
+        return nothing
+    end
     if det
         k(args..., Val(wg), Val(true), N.piv, pvv; ndrange = wg * (fz.nfused + fz.nsub))
     else
@@ -997,6 +1008,21 @@ function run_fused_bwd!(fz, wg, Yv, s, inv11, inv_ptr, backend, pvv::Val = Val(f
     end
     _check_solve_workgroup(wg)
     copyto!(fz.done, fz.done_base)
+    swg = SOLVE_SUB_WG[]
+    if swg > 0 && fz.nsub > 0 && fz.nfused > 0
+        # the fronts first; every parent of a subtree root is done when the subtrees start
+        bwd2_kernel!(backend, wg)(Yv, N.factor, inv11, inv_ptr, fz.flist, fz.slist, 0, S.subtree_ptr,
+                                  S.subtree_nodes, S.snparent, fz.done,
+                                  S.super_ptr, S.rowptr, S.rowval, S.front_ptr, S.front_nrows, S.front_ncols,
+                                  Val(wg), N.piv, pvv; ndrange = wg * fz.nfused)
+        SOLVE_PROF[] && (KA.synchronize(backend); t0 = time())
+        bwd2_kernel!(backend, swg)(Yv, N.factor, inv11, inv_ptr, view(fz.flist, 1:0), fz.slist, fz.nsub, S.subtree_ptr,
+                                   S.subtree_nodes, S.snparent, fz.done,
+                                   S.super_ptr, S.rowptr, S.rowval, S.front_ptr, S.front_nrows, S.front_ncols,
+                                   Val(swg), N.piv, pvv; ndrange = swg * fz.nsub)
+        SOLVE_PROF[] && (KA.synchronize(backend); SOLVE_TIMES[8] += time() - t0)   # [8]: the subtrees, backward
+        return nothing
+    end
     bwd2_kernel!(backend, wg)(Yv, N.factor, inv11, inv_ptr, fz.flist, fz.slist, fz.nsub, S.subtree_ptr,
                               S.subtree_nodes, S.snparent, fz.done,
                               S.super_ptr, S.rowptr, S.rowval, S.front_ptr, S.front_nrows, S.front_ncols,
@@ -1023,8 +1049,10 @@ end
 # the sweeps of `algo2_solve!` on the solve workspace `Y` (the permuted right-hand side in,
 # the permuted solution out): the part a CUDA graph replays (T34). The three parts are the
 # solve sub-phases of `solve_alg = "algo1"` ("solve_fwd", "solve_diag", "solve_bwd", T36)
+const SOLVE_SUB_WG = Ref(0)              # > 0: the subtrees of the fused solve in their own launch with this
+                                         # workgroup size (their fronts are a few columns wide), the fronts above in a second
 const SOLVE_PROF = Ref(false)            # synchronize between the sweeps of a solve and accumulate their times
-const SOLVE_TIMES = zeros(6)             # seconds: forward, diagonal, backward; [4] counts the solves; [5], [6] the
+const SOLVE_TIMES = zeros(8)             # seconds: forward, diagonal, backward; [4] counts the solves; [5], [6] the
                                          # dependency-counter segments of the forward and the backward sweep
 function algo2_sweeps!(s, inv11, inv_ptr, fz, det::Bool = false, piv::Bool = false)
     if SOLVE_PROF[]
