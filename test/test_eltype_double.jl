@@ -41,7 +41,10 @@ RUN_SHARED && @testset "double-word element type" begin
         @test 0 < SparseDirectSolver.default_pivot_epsilon(SDS_D32) < 1.0e-9
     end
 
-    for backend in BACKENDS
+    # oneAPI is left out: Intel's graphics compiler (libigc) crashes the process with a segmentation fault while it
+    # compiles a kernel on this element type (the generic matrix product, at the analysis; Aurora, Intel Data
+    # Center GPU Max 1550, oneAPI.jl 2.11), so there is nothing a test can catch
+    for backend in filter(b -> backend_name(b) != "oneAPI", BACKENDS)
         name = backend_name(backend)
         Random.seed!(666)
         A64 = random_spd(Float64, 200, 0.03)

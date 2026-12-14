@@ -24,7 +24,10 @@ whose Report blocks hold the details and the measurements.
   `Float64` keep their code paths. `default_pivot_epsilon(T)` is
   `eps(T)^(13/16)` for such a type. Tested with `GPUDouble32` on the CPU backend
   and CUDA (`test/test_eltype_double.jl`); DoubleFloats is a test dependency
-  only. Not tested on Metal or oneAPI.
+  only. Not supported on oneAPI: Intel's graphics compiler crashes while it
+  compiles a kernel on this element type (Intel Data Center GPU Max 1550,
+  oneAPI.jl 2.11), so the test leaves that backend out. The package's test
+  suite has not been run on Metal.
 
 ### Fixed
 
