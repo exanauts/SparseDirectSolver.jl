@@ -14,6 +14,19 @@ fused_matrix(backend, A, ::Type{INT} = Int32) where {INT} = api_matrix(backend, 
 # the CSR values of the lower triangle of A, in the order of `fused_matrix`
 fused_values(A, ::Type{INT} = Int32) where {INT} = host_csr_arrays(tril(A), INT)[3]
 
+# the analysis of `F` with the pairs of the ordering left to 1×1 pivots (`SDS.Fused.STATIC_2X2[] = false`, read
+# when the fused plan is built): the fused factor then equals the stock no-pivot one, replaced pivots included
+function analyze_1x1!(F)
+    old = SDS.Fused.STATIC_2X2[]
+    SDS.Fused.STATIC_2X2[] = false
+    try
+        analyze!(F)
+    finally
+        SDS.Fused.STATIC_2X2[] = old
+    end
+    return F
+end
+
 # analysis + factorization + solve of a fresh FusedSolver; returns (F, Ad, x, relres)
 function fused_solve(backend, A::SparseMatrixCSC{T}, structure; INT = Int32, perm = nothing, kwargs...) where {T}
     Ad = fused_matrix(backend, A, INT)
@@ -135,6 +148,21 @@ fused_indefinite_generators(::Type{T}) where {T} = (
     ("random_symindef 400", () -> random_symindef(T, 400, 0.01)),
     ("kkt_matrix 300+150, indefinite H", () -> kkt_matrix(T, 300, 150, 1.0; hessian = :indefinite)),
 )
+
+RUN_SHARED && @testset "greedy_pairs: weak rows matched by augmenting paths" begin
+    csr(A) = (At = sparse(transpose(A)); (At.colptr, At.rowval, At.nzval))
+    # row 1 is weak (zero diagonal): its heaviest neighbour is row 2
+    A = sparse([0.0 2.0 1.0; 2.0 1.0 0.0; 1.0 0.0 3.0])
+    @test SDS.greedy_pairs(csr(A)..., 3) == [(1, 2)]
+    @test SDS.greedy_pairs(csr(tril(A))..., 3) == [(1, 2)]         # one triangle gives the same pairs
+    # rows 1 and 2 are weak; row 1 prefers row 3, the only neighbour of row 2: the augmenting path moves row 1
+    # to row 4
+    B = sparse([0.0 0.0 5.0 1.0; 0.0 0.0 2.0 0.0; 5.0 2.0 4.0 0.0; 1.0 0.0 0.0 4.0])
+    @test SDS.greedy_pairs(csr(B)..., 4) == [(2, 3), (1, 4)]
+    # no weak row, no pair; a weak row without a neighbour stays alone
+    @test isempty(SDS.greedy_pairs(csr(sparse(1.0I, 3, 3))..., 3))
+    @test isempty(SDS.greedy_pairs(csr(sparse([0.0 0.0; 0.0 1.0]))..., 2))
+end
 
 RUN_SHARED && any(b -> b isa CPU, BACKENDS) && @testset "CPU backend: NotSupportedError" begin
     A = laplacian2d(Float64, 8, 8)
@@ -346,7 +374,7 @@ end
         F = FusedSolver(Ad, "S", 'L')
         setparam!(F, "matching_alg", alg)
         @test getparam(F, "matching_alg") == alg
-        analyze!(F)
+        analyze_1x1!(F)                                          # against the stock factor: 1×1 pivots on the pairs
         @test getparam(F, "pivot_pairs") == "default"            # the pairs of the matching shape the ordering
         slack && @test !isempty(F.inner.ordering.pairs)
         @test length(getparam(F, "scale_row")) == n
@@ -385,7 +413,7 @@ end
         # eager factorization
         G = FusedSolver(Ad, "S", 'L'; tuning = SDS.Fused.SDSTuning(; graph_max_n = typemax(Int)))
         setparam!(G, "matching_alg", alg)
-        analyze!(G)
+        analyze_1x1!(G)
         factorize!(G)
         fg, dg = to_host(G.inner.numeric.factor), to_host(G.inner.numeric.d)
         sameg = 0
@@ -396,6 +424,126 @@ end
         end
         @test sameg == 3
         backend_name(backend) == "CUDA" && @test !(G.gfact in (nothing, false))
+    end
+
+    # Static 2×2 pivots on the pairs of the ordering (narrow fronts of the fused kernel). On kkt_slack_matrix
+    # with δ = 0 the 1×1 pivots of the static order meet zero pivots, which are replaced; with the pairs of the
+    # matching taken as 2×2 pivots no pivot is replaced, and in Float64 the residual reaches the tolerance of the
+    # well-conditioned generators. The factor is in the stock layout of a factor with 2×2 pivots (`pivot_kind`,
+    # the off-diagonal entry of a block in `d[n + k]`), reproducible over refactorizations
+    @testset "\"S\", static 2×2 pivots on the pairs of the matching, $alg: $T" for T in eltypes_among((Float32, Float64)),
+                                                                              alg in ("algo5", "algo6")
+        Random.seed!(667)
+        A = kkt_slack_matrix(T, 200, 100, 0.0)
+        n = size(A, 1)
+        Ad = fused_matrix(backend, A)
+        b = rand(T, n)
+        bd = to_device(backend, b)
+        xd = similar(bd)
+        function run(static)
+            old = SDS.Fused.STATIC_2X2[]
+            SDS.Fused.STATIC_2X2[] = static
+            try
+                F = FusedSolver(Ad, "S", 'L')
+                setparam!(F, "matching_alg", alg)
+                analyze!(F)
+                factorize!(F)
+                solve!(F, xd, bd; asynchronous = false)
+                kinds = to_host(F.inner.numeric.pivot_kind)[1:n]
+                return (; F, kinds, info = getparam(F, "info"), npivots = getparam(F, "npivots"),
+                        inertia = getparam(F, "inertia"), res = relres(A, to_host(xd), b))
+            finally
+                SDS.Fused.STATIC_2X2[] = old
+            end
+        end
+        one = run(false)                                   # the pairs only shape the ordering
+        two = run(true)
+        npairs = length(two.F.inner.ordering.pairs)
+        @test npairs > 0
+        @test one.info == 0 && two.info == 0
+        @test count(==(SDS.PIVOT_KIND_2X2_FIRST), one.kinds) == 0
+        @test one.npivots > 0
+        n2 = count(==(SDS.PIVOT_KIND_2X2_FIRST), two.kinds)
+        @test 0 < n2 <= npairs
+        @test count(==(SDS.PIVOT_KIND_2X2_SECOND), two.kinds) == n2
+        @test all(k -> two.kinds[k] != SDS.PIVOT_KIND_2X2_FIRST || two.kinds[k + 1] == SDS.PIVOT_KIND_2X2_SECOND, 1:(n - 1))
+        @test two.npivots == 0
+        @test two.inertia == one.inertia
+        @test sum(two.inertia) == n
+        T == Float64 && @test two.res <= tol(T)
+        T == Float64 && @test two.res < one.res
+        # refactorization: the same values give the same factor and blocks; then new values
+        F = two.F
+        N = F.inner.numeric
+        f1, d1 = to_host(N.factor), to_host(N.d)
+        same = 0
+        for _ in 1:3
+            refactorize!(F)
+            same += to_host(N.factor) == f1 && to_host(N.d) == d1
+        end
+        @test same == 3
+        Dg = Diagonal(T.(1 .+ rand(n)))
+        A2 = sparse(Dg * A * Dg)
+        copyto!(Ad.nzVal, fused_values(A2))
+        refactorize!(F)
+        @test getparam(F, "info") == 0
+        solve!(F, xd, bd; asynchronous = false)
+        T == Float64 && @test relres(A2, to_host(xd), b) <= tol(T)
+        # a second solver without pairs between two solves of the first: each keeps its own diagonal step
+        G = FusedSolver(fused_matrix(backend, grid_kkt_matrix(T, 12, 12, 1.0)), "S", 'L')
+        analyze!(G)
+        factorize!(G)
+        solve!(F, xd, bd; asynchronous = false)
+        T == Float64 && @test relres(A2, to_host(xd), b) <= tol(T)
+        # the subtrees of the solve in their own launch give the same solution
+        x1 = to_host(xd)
+        old = SDS.Fused.SOLVE_SUB_WG[]
+        SDS.Fused.SOLVE_SUB_WG[] = 32
+        try
+            solve!(F, xd, bd; asynchronous = false)
+        finally
+            SDS.Fused.SOLVE_SUB_WG[] = old
+        end
+        @test norm(to_host(xd) - x1) <= tol(T) * norm(x1)
+    end
+
+    # The pairs of the weak rows (`SDS.GREEDY_PAIRS`: no weighted matching, no scaling) on kkt_matrix with δ = 0:
+    # every dual row has a zero diagonal and is paired; without pairs the static order replaces pivots
+    @testset "\"S\", static 2×2 pivots on the pairs of the weak rows: $T" for T in eltypes_among((Float32, Float64))
+        Random.seed!(667)
+        nh, nj = 300, 150
+        A = kkt_matrix(T, nh, nj, 0.0)
+        n = size(A, 1)
+        Ad = fused_matrix(backend, A)
+        b = rand(T, n)
+        bd = to_device(backend, b)
+        xd = similar(bd)
+        function run(greedy)
+            old = SDS.GREEDY_PAIRS[]
+            SDS.GREEDY_PAIRS[] = greedy
+            try
+                F = FusedSolver(Ad, "S", 'L')
+                setparam!(F, "matching_alg", "none")
+                analyze!(F)
+                factorize!(F)
+                solve!(F, xd, bd; asynchronous = false)
+                kinds = to_host(F.inner.numeric.pivot_kind)[1:n]
+                return (; pairs = copy(F.inner.ordering.pairs), kinds, info = getparam(F, "info"),
+                        npivots = getparam(F, "npivots"), inertia = getparam(F, "inertia"),
+                        res = relres(A, to_host(xd), b))
+            finally
+                SDS.GREEDY_PAIRS[] = old
+            end
+        end
+        plain = run(false)
+        paired = run(true)
+        @test isempty(plain.pairs) && plain.npivots > 0
+        @test length(paired.pairs) == nj
+        @test all(p -> p[1] <= nh < p[2], paired.pairs)          # a dual row with a primal row
+        @test paired.info == 0 && paired.npivots == 0
+        @test count(==(SDS.PIVOT_KIND_2X2_FIRST), paired.kinds) > 0
+        @test paired.inertia == (nh, nj)
+        @test paired.res <= tol(T)
     end
 
     # #194: iterative refinement on the fused solve (ir_n_steps, read at every solve) with matching and pivot
@@ -414,7 +562,7 @@ end
         for (name, value) in (("matching_alg", "algo5"), ("deterministic_mode", 1))
             setparam!(F, name, value)
         end
-        analyze!(F)
+        analyze_1x1!(F)                                                # the replaced pivots of the 1×1 static order
         factorize!(F)
         @test getparam(F, "info") == 0
         @test getparam(F, "npivots") > 0

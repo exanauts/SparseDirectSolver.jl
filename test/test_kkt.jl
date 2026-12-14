@@ -703,7 +703,15 @@ end
         bd = to_device(backend, b)
         xs = Dict{Any, Vector{T}}()
         for fused in (SDS.forward_progress(backend) ? (false, true) : (false,)), k in (nothing, 0, 2)
-            K = KKTSolver(args...; factorization = :ldl, matching = "algo5", fused, ir_n_steps = k)
+            # 1×1 pivots on the pairs of the matching (read when the fused plan is built): the replaced pivots this
+            # testset is about; with the static 2×2 pivots of the fused pipeline none is replaced here
+            old = SDS.Fused.STATIC_2X2[]
+            SDS.Fused.STATIC_2X2[] = false
+            K = try
+                KKTSolver(args...; factorization = :ldl, matching = "algo5", fused, ir_n_steps = k)
+            finally
+                SDS.Fused.STATIC_2X2[] = old
+            end
             @test SDS.pipeline(K) === (fused ? :fused : :stock)
             @test getparam(K, "info") == 0
             @test getparam(K, "npivots") > 0

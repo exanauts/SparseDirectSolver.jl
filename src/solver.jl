@@ -535,10 +535,13 @@ end
 _device_backend(solver::DirectSolver) =
     solver.backend isa KernelAbstractions.CPU ? nothing : solver.backend
 
-# Pairs for static 2×2 pivots without a weighted matching. A row is weak when its diagonal is absent or
-# at most `tau` times its largest off-diagonal entry. The edges with a weak endpoint are taken in the
-# order of decreasing weight |a_ij| / sqrt(max_i max_j), and an edge becomes a pair when both of its
-# endpoints are still free. `rp`, `cv` are 1-based CSR arrays (any triangle or the full matrix).
+# Pairs for static 2×2 pivots without a weighted matching (no MC64, no scaling). A row is weak when its
+# diagonal is absent or at most `tau` times its largest off-diagonal entry. The weak rows are matched to
+# rows that are not weak by a maximum matching on augmenting paths (depth-first, the heaviest entries
+# first): a first pass on the entries of at least `theta` times the row's largest one, a second pass on
+# all entries for the rows it left unmatched. `rp`, `cv` are 1-based CSR arrays (any triangle or the full
+# matrix). Off by default; `GREEDY_PAIRS[] = true` makes the analysis use these pairs in place of the
+# matching of `matching_alg` and the pairs of `pivot_pairs`.
 const GREEDY_PAIRS = Ref(false)
 const GREEDY_PAIR_TAU = Ref(1.0e-6)
 const GREEDY_PAIR_THETA = Ref(0.1)
@@ -649,18 +652,13 @@ function greedy_pairs(rp::AbstractVector{<:Integer}, cv::AbstractVector{<:Intege
     return pairs
 end
 
-const REORDER_TIMES = Dict{Symbol, Float64}()     # wall seconds of the last reordering, by step (diagnostic)
-_rtic!(name::Symbol, t0) = (REORDER_TIMES[name] = get(REORDER_TIMES, name, 0.0) + (time() - t0); time())
-
 function _reorder!(solver::DirectSolver{T}) where {T}
     _check_analysis_supported(solver)
     _poll_interrupt(solver.options.user_host_interrupt)
     tic = time_ns()
-    empty!(REORDER_TIMES); t0 = time()
     A = solver.A
     solver.host_rowptr = Array(A.rowptr)
     solver.host_colval = Array(A.colval)
-    t0 = _rtic!(:host_copy, t0)
     greedy = GREEDY_PAIRS[] && solver.options.user_perm === nothing && solver.options.schur_mode != 1 &&
              _pairs_structure(_structure(solver.structure))
     if greedy
@@ -670,25 +668,20 @@ function _reorder!(solver::DirectSolver{T}) where {T}
         P = SymmetricPattern(solver.host_rowptr, solver.analysis_colval, A.nrows, solver.structure;
                              view = _stored_view(solver), index = A.index, device = _device_backend(solver))
         solver.host_pattern = P
-        t0 = _rtic!(:pattern, t0)
         rp, cv = _host_pattern(solver.host_rowptr, solver.host_colval, A.nrows, A.index)
         pairs = greedy_pairs(rp, cv, Array(_first_member(A)), A.nrows)
-        t0 = _rtic!(:greedy_pairs, t0)
         solver.ordering = compute_ordering(P, solver.options; T, pairs)
-        t0 = _rtic!(:compute_ordering, t0)
         solver.schur = nothing
     else
     # matching and scaling (from the values of the first batch member); "G": the analysis runs on (Dr A Dc)[:, q]
     m = compute_matching(solver.host_rowptr, solver.host_colval, _first_member(A), A.nrows, solver.structure,
                          solver.options; view = _stored_view(solver), index = A.index)
     solver.host_matching = m
-    t0 = _rtic!(:matching, t0)
     solver.analysis_colval = m === nothing || m.symmetric ? solver.host_colval :
                              matched_colval(m, solver.host_colval, A.index)
     P = SymmetricPattern(solver.host_rowptr, solver.analysis_colval, A.nrows, solver.structure;
                          view = _stored_view(solver), index = A.index, device = _device_backend(solver))
     solver.host_pattern = P                 # reused by _symbolic! (same arrays, same analysis)
-    t0 = _rtic!(:pattern, t0)
     if solver.options.schur_mode == 1
         # Schur complement mode: the Schur rows and columns last, no 2×2 pivot pairs
         flags = schur_flags(solver.options.user_schur_indices, A.nrows)
@@ -701,17 +694,13 @@ function _reorder!(solver::DirectSolver{T}) where {T}
         pairs = pairs_enabled(solver.structure, solver.options) ?
                 matching_pairs(m, solver.host_rowptr, solver.host_colval, _first_member(A), A.nrows, solver.structure,
                                solver.options; view = _stored_view(solver), index = A.index) : Tuple{Int, Int}[]
-        t0 = _rtic!(:matching_pairs, t0)
         solver.ordering = compute_ordering(P, solver.options; T, pairs)
-        t0 = _rtic!(:compute_ordering, t0)
         solver.schur = nothing
     else
         # 2×2 pivot pairs ("S"/"H"): the only host copy of the values, at analysis (of the first batch member)
         pp = analysis_pairs(P, solver.host_rowptr, solver.host_colval, _first_member(A), A.nrows, solver.structure,
                             solver.options; view = _stored_view(solver), index = A.index)
-        t0 = _rtic!(:analysis_pairs, t0)
         solver.ordering = compute_ordering(P, solver.options; T, pp.pairs, pp.candidates)
-        t0 = _rtic!(:compute_ordering, t0)
         solver.schur = nothing
     end
     end

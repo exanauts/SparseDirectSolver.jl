@@ -975,9 +975,7 @@ function run_fused!(fz, wg, Yv, s, inv11, inv_ptr, backend, det::Bool = false, p
     swg = SOLVE_SUB_WG[]
     if swg > 0 && !det && fz.nsub > 0 && fz.nfused > 0
         # the subtrees wait for nothing: their own launch, then the fronts, whose counters they have signalled
-        SOLVE_PROF[] && (KA.synchronize(backend); t0 = time())
         fwd2_kernel!(backend, swg)(args..., Val(swg), Val(false), N.piv, pvv; ndrange = swg * fz.nsub)
-        SOLVE_PROF[] && (KA.synchronize(backend); SOLVE_TIMES[7] += time() - t0)   # [7]: the subtrees, forward
         k(Yv, N.factor, inv11, inv_ptr, fz.flist, fz.slist, 0, S.subtree_ptr, S.subtree_nodes, S.snparent,
           fz.arrived, fz.nchild, S.super_ptr, S.rowptr, S.rowval, S.front_ptr, S.front_nrows, S.front_ncols, Uv,
           S.child_ptr, S.child_list, S.relind_ptr, S.relind, Val(wg), Val(false), N.piv, pvv; ndrange = wg * fz.nfused)
@@ -1015,12 +1013,10 @@ function run_fused_bwd!(fz, wg, Yv, s, inv11, inv_ptr, backend, pvv::Val = Val(f
                                   S.subtree_nodes, S.snparent, fz.done,
                                   S.super_ptr, S.rowptr, S.rowval, S.front_ptr, S.front_nrows, S.front_ncols,
                                   Val(wg), N.piv, pvv; ndrange = wg * fz.nfused)
-        SOLVE_PROF[] && (KA.synchronize(backend); t0 = time())
         bwd2_kernel!(backend, swg)(Yv, N.factor, inv11, inv_ptr, view(fz.flist, 1:0), fz.slist, fz.nsub, S.subtree_ptr,
                                    S.subtree_nodes, S.snparent, fz.done,
                                    S.super_ptr, S.rowptr, S.rowval, S.front_ptr, S.front_nrows, S.front_ncols,
                                    Val(swg), N.piv, pvv; ndrange = swg * fz.nsub)
-        SOLVE_PROF[] && (KA.synchronize(backend); SOLVE_TIMES[8] += time() - t0)   # [8]: the subtrees, backward
         return nothing
     end
     bwd2_kernel!(backend, wg)(Yv, N.factor, inv11, inv_ptr, fz.flist, fz.slist, fz.nsub, S.subtree_ptr,
@@ -1051,21 +1047,9 @@ end
 # solve sub-phases of `solve_alg = "algo1"` ("solve_fwd", "solve_diag", "solve_bwd", T36)
 const SOLVE_SUB_WG = Ref(0)              # > 0: the subtrees of the fused solve in their own launch with this
                                          # workgroup size (their fronts are a few columns wide), the fronts above in a second
-const SOLVE_PROF = Ref(false)            # synchronize between the sweeps of a solve and accumulate their times
-const SOLVE_TIMES = zeros(8)             # seconds: forward, diagonal, backward; [4] counts the solves; [5], [6] the
-                                         # dependency-counter segments of the forward and the backward sweep
-function algo2_sweeps!(s, inv11, inv_ptr, fz, det::Bool = false, piv::Bool = false)
-    if SOLVE_PROF[]
-        be = KA.get_backend(s.workspace.Y)
-        KA.synchronize(be); t0 = time()
-        algo2_forward!(s, inv11, inv_ptr, fz, det, piv); KA.synchronize(be); t1 = time()
-        algo2_diagonal!(s, piv); KA.synchronize(be); t2 = time()
-        algo2_backward!(s, inv11, inv_ptr, fz, piv); KA.synchronize(be); t3 = time()
-        SOLVE_TIMES[1] += t1 - t0; SOLVE_TIMES[2] += t2 - t1; SOLVE_TIMES[3] += t3 - t2; SOLVE_TIMES[4] += 1
-        return nothing
-    end
+function algo2_sweeps!(s, inv11, inv_ptr, fz, det::Bool = false, piv::Bool = false, blocks::Bool = false)
     algo2_forward!(s, inv11, inv_ptr, fz, det, piv)
-    algo2_diagonal!(s, piv)
+    algo2_diagonal!(s, piv, blocks)
     algo2_backward!(s, inv11, inv_ptr, fz, piv)
     return nothing
 end
@@ -1124,13 +1108,7 @@ function _algo2_forward!(s, inv11, inv_ptr, fz, det::Bool, pvv::Val)
         while k < fzk.i1
             fwd_entry(k); k += 1
         end
-        if SOLVE_PROF[]
-            KA.synchronize(backend); t0 = time()
-            run_fused!(fzk, wg, Yv, s, inv11, inv_ptr, backend, det, pvv)
-            KA.synchronize(backend); SOLVE_TIMES[5] += time() - t0
-        else
-            run_fused!(fzk, wg, Yv, s, inv11, inv_ptr, backend, det, pvv)
-        end
+        run_fused!(fzk, wg, Yv, s, inv11, inv_ptr, backend, det, pvv)
         k = fzk.i2 + 1
     end
     while k <= length(plan.kind)
@@ -1140,15 +1118,16 @@ function _algo2_forward!(s, inv11, inv_ptr, fz, det::Bool, pvv::Val)
 end
 
 # the diagonal step between the unit-triangular sweeps of LDLᵀ: D⁻¹ on the first column of `Y`, 1×1
-# pivots by a broadcast or (`piv`: in-front pivoting, which may hold the 2×2 blocks of Bunch–Kaufman)
+# pivots by a broadcast or (`piv`: in-front pivoting, which may hold the 2×2 blocks of Bunch–Kaufman;
+# `blocks`: the static 2×2 pivots on the pairs of the ordering)
 # the stock diagonal sweep (one launch, in factor order, as the forward sweep leaves `Y`); nothing for
 # Cholesky
-function algo2_diagonal!(s, piv::Bool = false)
+function algo2_diagonal!(s, piv::Bool = false, blocks::Bool = false)
     S, N, ws = s.symbolic, s.numeric, s.workspace
     if SDS._is_ldlt_structure(S.structure)
         n = S.n
         Yv = vec(ws.Y)
-        if piv || P2_ACTIVE[]
+        if piv || blocks
             SDS.diagonal_sweep!(ws, S, N; nrhs = 1)
         elseif length(Yv) == n
             Yv ./= view(N.d, 1:n)
@@ -1194,13 +1173,7 @@ function _algo2_backward!(s, inv11, inv_ptr, fz, pvv::Val)
         while k > fzk.i2
             bwd_entry(k); k -= 1
         end
-        if SOLVE_PROF[]
-            KA.synchronize(backend); t0 = time()
-            run_fused_bwd!(fzk, wg, Yv, s, inv11, inv_ptr, backend, pvv)
-            KA.synchronize(backend); SOLVE_TIMES[6] += time() - t0
-        else
-            run_fused_bwd!(fzk, wg, Yv, s, inv11, inv_ptr, backend, pvv)
-        end
+        run_fused_bwd!(fzk, wg, Yv, s, inv11, inv_ptr, backend, pvv)
         k = fzk.i1 - 1
     end
     while k >= 1
@@ -1226,6 +1199,7 @@ mutable struct FusedSolve{VT, VI, IF, FZ}
     gdet::Bool               # the deterministic_mode the graph was captured with
     current::Bool            # the inverses are those of the current factor (DirectSolver's bookkeeping)
     pivoted::Bool            # the factor has in-front pivoting (`set_pivoted!`, issue #167)
+    blocks::Bool             # the factor has static 2×2 pivots: the diagonal step solves the blocks of `pivot_kind`
 end
 
 # the fused solve of the analysis of `s` (a DirectSolver, or anything with its `symbolic`,
@@ -1252,7 +1226,7 @@ function fused_solve_plan(s; workgroup::Int, graph::Bool = false, all_segments::
     for (fzk, _) in segs
         bytes += sum(k -> _device_bytes(fzk[k]), keys(fzk))
     end
-    return FusedSolve(inv11, inv_ptr, invertf, (segs, true), bytes, graph, nothing, false, false, false)
+    return FusedSolve(inv11, inv_ptr, invertf, (segs, true), bytes, graph, nothing, false, false, false, false)
 end
 
 """
@@ -1278,14 +1252,15 @@ end
 # call per `det` runs eagerly (it compiles the kernels) and captures the graph, later calls replay it
 function fused_sweeps!(fs::FusedSolve, s, det::Bool)
     piv = fs.pivoted
+    blk = fs.blocks
     if fs.graph
         det == fs.gdet || (fs.gsolve = nothing)    # a graph is captured for one forward-sweep variant
         if fs.gsolve === nothing
-            algo2_sweeps!(s, fs.inv11, fs.inv_ptr, fs.fz, det, piv)
+            algo2_sweeps!(s, fs.inv11, fs.inv_ptr, fs.fz, det, piv, blk)
             inv11, inv_ptr, fz = fs.inv11, fs.inv_ptr, fs.fz
             backend = KA.get_backend(s.workspace.Y)
-            g = det ? SDS.capture_graph(backend, () -> algo2_sweeps!(s, inv11, inv_ptr, fz, true, piv)) :
-                      SDS.capture_graph(backend, () -> algo2_sweeps!(s, inv11, inv_ptr, fz, false, piv))
+            g = det ? SDS.capture_graph(backend, () -> algo2_sweeps!(s, inv11, inv_ptr, fz, true, piv, blk)) :
+                      SDS.capture_graph(backend, () -> algo2_sweeps!(s, inv11, inv_ptr, fz, false, piv, blk))
             fs.gsolve = something(g, false)
             fs.gdet = det
             return nothing
@@ -1295,7 +1270,7 @@ function fused_sweeps!(fs::FusedSolve, s, det::Bool)
             return nothing
         end
     end
-    algo2_sweeps!(s, fs.inv11, fs.inv_ptr, fs.fz, det, piv)
+    algo2_sweeps!(s, fs.inv11, fs.inv_ptr, fs.fz, det, piv, blk)
     return nothing
 end
 
@@ -1329,7 +1304,7 @@ _sv(ws, S, N) = (; symbolic = S, numeric = N, workspace = ws)
 SDS._fused_sweeps!(fs::FusedSolve, ws, S, N, det::Bool) = fused_sweeps!(fs, _sv(ws, S, N), det)
 SDS._fused_forward!(fs::FusedSolve, ws, S, N, det::Bool) =
     algo2_forward!(_sv(ws, S, N), fs.inv11, fs.inv_ptr, fs.fz, det, fs.pivoted)
-SDS._fused_diagonal!(fs::FusedSolve, ws, S, N) = algo2_diagonal!(_sv(ws, S, N), fs.pivoted)
+SDS._fused_diagonal!(fs::FusedSolve, ws, S, N) = algo2_diagonal!(_sv(ws, S, N), fs.pivoted, fs.blocks)
 SDS._fused_backward!(fs::FusedSolve, ws, S, N) =
     algo2_backward!(_sv(ws, S, N), fs.inv11, fs.inv_ptr, fs.fz, fs.pivoted)
 SDS._fused_solve_plan(s::SDS.DirectSolver) =
@@ -1630,11 +1605,6 @@ end
 # `p2_convert_kernel!` rotates the stored panel back after the factorization and writes the 2×2 block
 # to `d` and `pivot_kind`, so that the solve sees the stock layout of a factor with 2×2 pivots.
 const STATIC_2X2 = Ref(true)            # consume the pairs of the matching as 2×2 pivots
-const P2_ACTIVE = Ref(false)            # the factor of the last plan has 2×2 blocks (diagonal step)
-const BK = Ref(false)                    # the pivoted fused plan (pivot_type = 'D') runs Bunch–Kaufman instead
-const PAIRS_MODE = Ref(:auto)
-const FACT_PROF = Ref(false)             # synchronize between the stages of a refactorization and record them
-const FACT_TIMES = zeros(3)              # seconds: subtrees, fused kernel + host fronts, conversion + inverse            # :auto (pairs only with a job-5 matching), :default, :all, :none
 
 # thread 1: the rotation of the pair starting at column j, into rotl (c, s); (1, 0) when j starts no pair
 @inline function _front_ldl_rot1!(sh, st, rotl, j, v, li, front_ncols, g0, p2flag)
@@ -1700,106 +1670,6 @@ end
         end
     end
     return nothing
-end
-
-# the Jacobi rotation (c, s) that diagonalizes [a b; b c2]: with J = [c s; -s c], Jᵀ [a b; b c2] J is
-# diag(a - t b, c2 + t b), t = s / c
-@inline function _jacobi(a::R, b::R, c2::R) where {R}
-    (iszero(b) || !isfinite(a) || !isfinite(b) || !isfinite(c2)) && return one(R), zero(R)
-    tau = (c2 - a) / (2 * b)
-    t = (tau >= zero(R) ? one(R) : -one(R)) / (abs(tau) + sqrt(one(R) + tau * tau))
-    cs = one(R) / sqrt(one(R) + t * t)
-    return cs, t * cs
-end
-
-# Bunch–Kaufman in the pivoted narrow panels: the panel is factored with the stock pivot steps (1×1 and
-# 2×2 pivots, D and pivot_kind in the stock layout). The consumers of the panel (the SYRK into the
-# contribution block and the TILE roles) only know 1×1 pivots, so for every 2×2 block the two columns
-# of L below F₁₁ are rotated to the eigenvectors of the block and its two eigenvalues take the place of
-# the diagonal of D: L₂₁ D L₂₁ᵀ is unchanged. `p2_convert_bk_kernel!` undoes it after the factorization.
-# Phase 1: the columns of the panel below F₁₁, and the rotations into p2rot.
-@inline function _front_bk_rot!(factor, d, pivot_kind, p2rot, v, li, front_ptr, front_nrows, front_ncols, g0,
-                                ::Val{WG}) where {WG}
-    @inbounds begin
-        w = Int(front_ncols[v]); f = Int(front_nrows[v]); p0 = Int(front_ptr[v])
-        n = length(d) >> 1
-        for j in 1:w
-            cs = one(eltype(p2rot)); sn = zero(eltype(p2rot))
-            if j < w && pivot_kind[g0 + j] == SDS.PIVOT_KIND_2X2_FIRST
-                cs, sn = _jacobi(real(d[g0 + j]), real(d[n + g0 + j]), real(d[g0 + j + 1]))
-                if !iszero(sn)
-                    for i in (w + li):WG:f
-                        ia = p0 + (j - 1) * f + i - 1
-                        ib = ia + f
-                        x = factor[ia]; y = factor[ib]
-                        factor[ia] = cs * x - sn * y
-                        factor[ib] = sn * x + cs * y
-                    end
-                end
-            end
-            if li == 1                               # every column: a refactorization may move the blocks
-                p2rot[2 * (g0 + j) - 1] = cs
-                p2rot[2 * (g0 + j)] = sn
-            end
-        end
-    end
-    return nothing
-end
-
-# Phase 2: the eigenvalues into d and the diagonal slots of sh
-@inline function _front_bk_diag!(sh, d, pivot_kind, p2rot, v, li, front_ncols, g0, ::Val{WG}) where {WG}
-    @inbounds begin
-        w = Int(front_ncols[v])
-        n = length(d) >> 1
-        for j in li:WG:(w - 1)
-            sn = p2rot[2 * (g0 + j)]
-            if pivot_kind[g0 + j] == SDS.PIVOT_KIND_2X2_FIRST && !iszero(sn)
-                t = sn / p2rot[2 * (g0 + j) - 1]
-                a = d[g0 + j]; b = d[n + g0 + j]; c2 = d[g0 + j + 1]
-                d[g0 + j] = a - t * b
-                d[g0 + j + 1] = c2 + t * b
-                sh[SDS._packed(j, j, 64)] = a - t * b
-                sh[SDS._packed(j + 1, j + 1, 64)] = c2 + t * b
-            end
-        end
-    end
-    return nothing
-end
-
-# after the factorization: the columns of L below F₁₁ back to the basis of the 2×2 blocks, the blocks back into d
-@kernel function p2_convert_bk_kernel!(factor, d, @Const(pivot_kind), @Const(p2rot), @Const(fronts),
-                                       @Const(super_ptr), @Const(front_ptr), @Const(front_nrows),
-                                       @Const(front_ncols), n, ::Val{WG}) where {WG}
-    li = @index(Local, Linear)
-    G = @index(Group, Linear)
-    @inbounds begin
-        v = Int(fronts[G])
-        w = Int(front_ncols[v]); f = Int(front_nrows[v]); p0 = Int(front_ptr[v]); g0 = Int(super_ptr[v]) - 1
-        for i in (w + li):WG:f
-            for j in 1:(w - 1)
-                sn = p2rot[2 * (g0 + j)]
-                if !iszero(sn)
-                    cs = p2rot[2 * (g0 + j) - 1]
-                    ia = p0 + (j - 1) * f + i - 1
-                    ib = ia + f
-                    x = factor[ia]; y = factor[ib]
-                    factor[ia] = cs * x + sn * y
-                    factor[ib] = cs * y - sn * x
-                end
-            end
-        end
-        @synchronize
-        for j in li:WG:(w - 1)
-            sn = p2rot[2 * (g0 + j)]
-            if !iszero(sn)
-                cs = p2rot[2 * (g0 + j) - 1]
-                l1 = d[g0 + j]; l2 = d[g0 + j + 1]
-                d[g0 + j] = cs * cs * l1 + sn * sn * l2
-                d[g0 + j + 1] = sn * sn * l1 + cs * cs * l2
-                d[n + g0 + j] = cs * sn * (l2 - l1)
-            end
-        end
-    end
 end
 
 # after the factorization: rotate the panels of the fronts in `fronts` back to the basis of the matrix
@@ -2049,15 +1919,6 @@ end
                     li == 1 && SDS._lt_decide1!((sh, factor), ctl, lpv, red, redi, d, pivot_kind, gpiv, psgo, gperm,
                                                 aux, prm, Val(WG), Val(64), Val(true))
                     @synchronize
-                    if ctl[SDS._LT_PHASE] == 2              # Bunch–Kaufman: the column of the largest off-diagonal entry
-                        SDS._lt_pass2!((sh, factor), ctl, red, redi, li, Val(WG), prm, Val(64))
-                        @synchronize
-                        SDS._lt_stage1!(red, redi, ctl, li, Val(WG), Val(2))
-                        @synchronize
-                        li == 1 && SDS._lt_decide2!((sh, factor), ctl, lpv, red, redi, d, pivot_kind, gpiv, psgo,
-                                                    gperm, aux, prm, Val(WG), Val(64), Val(true))
-                        @synchronize
-                    end
                     if ctl[SDS._LT_PHASE] == 3              # the fallback scan (uniform over the workgroup)
                         SDS._lt_pass3!((sh, factor), ctl, red, redi, li, Val(WG), aux, prm, Val(64))
                         @synchronize
@@ -2076,12 +1937,6 @@ end
                 @synchronize
                 SDS._lt_stage!(sh, factor, ctl, li, Val(64), Val(WG), false)
                 li == 1 && (st[1] = Int32(ctl[SDS._ST_STATUS]))    # the failed assembled column, as stock
-                if P2
-                    @synchronize
-                    _front_bk_rot!(factor, d, pivot_kind, p2rot, v, li, front_ptr, front_nrows, front_ncols, g0, Val(WG))
-                    @synchronize
-                    _front_bk_diag!(sh, d, pivot_kind, p2rot, v, li, front_ncols, g0, Val(WG))
-                end
             else
                 for j in 1:w
                     if LDL && P2
@@ -2768,7 +2623,7 @@ function build_fused_plan(s; ldl::Bool = false, inkernel_wides::Union{Nothing, B
     RT = real(T)
     psgo = pivot ? (ps === nothing ? KA.zeros(backend, Int8, max(S.n, 1)) : _dvec(backend, Int8.(ps))) :
                    KA.zeros(backend, Int8, 1)
-    prm = SDS._LDLTDevice{RT, true}(pivot ? (BK[] ? SDS._LT_PIVOT_BK : SDS._LT_PIVOT_DIAGONAL) : SDS._LT_PIVOT_NONE,
+    prm = SDS._LDLTDevice{RT, true}(pivot ? SDS._LT_PIVOT_DIAGONAL : SDS._LT_PIVOT_NONE,
                                      RT(s.options.pivot_threshold), RT(pivot_eps), false)
     nodes = S.schedule.group_nodes
     rows_h = S.schedule.rows
@@ -3039,15 +2894,7 @@ function build_fused_plan(s; ldl::Bool = false, inkernel_wides::Union{Nothing, B
             any2 && push!(p2fronts_h, Int32(v))
         end
     end
-    p2bk = ldl && pivot && BK[]
-    if p2bk                                          # any narrow front of the fused kernel may take 2×2 pivots
-        for v in 1:ns
-            (covered[v] || width_h[v] > 64 || width_h[v] < 2) && continue
-            push!(p2fronts_h, Int32(v))
-        end
-    end
     p2 = !isempty(p2fronts_h)
-    P2_ACTIVE[] = p2
     SDS._log(SDS.LOG_DEBUG, () -> "fused plan: $(count(==(1), p2flag_h)) static 2x2 pivots in $(length(p2fronts_h)) fronts")
     nchild = Int32[chp[v + 1] - chp[v] for v in 1:ns]
     for v in 1:ns
@@ -3099,7 +2946,7 @@ function build_fused_plan(s; ldl::Bool = false, inkernel_wides::Union{Nothing, B
             # pivot_sign); `pivv` the kernel's compile-time switch
             piv = pivot, pivv = Val(pivot), prm, psgo,
             # static 2×2 pivots on the pairs of the matching
-            p2, p2bk, p2v = Val(p2), p2flag = _dvec(backend, p2flag_h), p2fronts = _dvec(backend, p2fronts_h),
+            p2, p2v = Val(p2), p2flag = _dvec(backend, p2flag_h), p2fronts = _dvec(backend, p2fronts_h),
             p2rot = KA.zeros(backend, RT, p2 ? 2 * S.n : 2), dlam = KA.zeros(backend, T, p2 ? S.n : 1))
 end
 
@@ -3157,7 +3004,6 @@ function refact_fused_launches!(s, nzval, fp)
             end
         end
     end
-    FACT_PROF[] && (KA.synchronize(backend); FACT_TIMES[1] = time())
     fill!(fp.pcb, zero(eltype(fp.pcb)))
     isempty(fp.czero) ||                               # zero + scatter A into every C-group front (panel only)
         czero_scatter_kernel!(backend, WGF)(N.factor, nzval, S.amap, S.amap_ptr, S.amap_src, fp.czero, S.front_ptr,
@@ -3189,12 +3035,7 @@ function refact_fused_launches!(s, nzval, fp)
             signal_kernel!(backend, 32)(fp.cbd, fp.arrived, S.snparent, v; ndrange = 32)
         end
     end
-    FACT_PROF[] && (KA.synchronize(backend); FACT_TIMES[2] = time())
-    if fp.p2 && fp.p2bk
-        p2_convert_bk_kernel!(backend, WGF)(N.factor, N.d, N.pivot_kind, fp.p2rot, fp.p2fronts, S.super_ptr,
-                                            S.front_ptr, S.front_nrows, S.front_ncols, S.n, Val(WGF);
-                                            ndrange = WGF * length(fp.p2fronts))
-    elseif fp.p2
+    if fp.p2
         # the pivots of the rotated pairs are the eigenvalues of their blocks: kept for the inertia
         copyto!(fp.dlam, 1, N.d, 1, S.n)
         p2_convert_kernel!(backend, WGF)(N.factor, N.d, N.pivot_kind, fp.p2rot, fp.p2fronts, S.super_ptr,
@@ -3511,9 +3352,7 @@ end
 # ordering, as on the stock pipeline of `KKTSolver`); evaluated at every analysis
 function _fused_pairs!(F::FusedSolver)
     F.ldl || return F
-    mode = PAIRS_MODE[] === :auto ? (SDS.matching_job(F.inner.options.matching_alg) == 5 ? "default" : "none") :
-                                    String(PAIRS_MODE[])
-    SDS.setparam!(F.inner, "pivot_pairs", mode)
+    SDS.setparam!(F.inner, "pivot_pairs", SDS.matching_job(F.inner.options.matching_alg) == 5 ? "default" : "none")
     return F
 end
 
@@ -3532,9 +3371,7 @@ end
 # STAGE_REORDERED and its inner DirectSolver analyzed (`KKTSolver`'s fallback to the stock pipeline)
 function _fused_symbolic!(F::FusedSolver{T}; strict::Bool = true) where {T}
     s = F.inner
-    t0 = time()
     SDS.execute!("symbolic_factorization", s, nothing, nothing; asynchronous = false)
-    t0 = _tic!(:inner_symbolic, t0)
     if !fused_solve_feasible(s)
         strict && throw(_no_narrow_entry_error())
         return false
@@ -3543,9 +3380,7 @@ function _fused_symbolic!(F::FusedSolver{T}; strict::Bool = true) where {T}
     x = KA.zeros(s.backend, T, n)
     b = KA.zeros(s.backend, T, n)
     SDS.execute!("factorization", s, x, b; asynchronous = false)
-    KA.synchronize(s.backend); t0 = _tic!(:stock_factorization, t0)
     SDS.execute!("solve", s, x, b; asynchronous = false)   # allocates the solve workspace
-    KA.synchronize(s.backend); t0 = _tic!(:stock_solve, t0)
     t = F.tuning
     merged = t.wides === :merged
     # LDL wide fronts are always factored in-kernel (the no-pivot LDLᵀ of the fused
@@ -3562,12 +3397,11 @@ function _fused_symbolic!(F::FusedSolver{T}; strict::Bool = true) where {T}
     pivot = F.ldl && s.options.pivot_type == SDS.PIVOT_DIAGONAL
     fp = build_fused_plan(s; ldl = F.ldl, inkernel_wides = inkernel, merge_segments = merged,
                           wides_potrf = false, wgf = t.workgroup, scap = t.spin_cap, host_min, pivot)
-    t0 = _tic!(:fused_plan, t0)
     # the solve plan (the one of solve_alg = "algo1"): the inverses and one merged dependency-counter
     # sweep over the whole tree; with pivoting the sweeps apply the pivot order of the factor
     fs = fused_solve_plan(s; workgroup = t.solve_workgroup, graph = _graph_solve_ok(F))
-    t0 = _tic!(:fused_solve_plan, t0)
     set_pivoted!(fs, pivot)
+    fs.blocks = fp.p2
     # the refinement workspace (residual map, residual, copy of the right-hand side) when the solve refines; the
     # stock solve above has allocated it then, `_refinement!` only returns it
     s.options.ir_n_steps > 0 && SDS._refinement!(s, 1)
@@ -3700,18 +3534,10 @@ end
 # when the fused solve has no plan entry to start from (a matrix without a front of width <= MW), decided on the
 # symbolic analysis before the stock factorization and the fused plans; the inner DirectSolver is then analyzed
 # (with the options of the fused pipeline) and `F` cannot factorize. Every other error raises as in "analysis"
-const ANALYSIS_TIMES = Dict{Symbol, Float64}()     # wall seconds of the last analysis, by step (diagnostic)
-_tic!(name::Symbol, t0) = (ANALYSIS_TIMES[name] = get(ANALYSIS_TIMES, name, 0.0) + (time() - t0); time())
-
 function _try_analysis!(F::FusedSolver)
-    empty!(ANALYSIS_TIMES)
-    t0 = time()
     _fused_reorder!(F)
-    KA.synchronize(F.inner.backend)
-    t0 = _tic!(:reorder, t0)
     ok = _fused_symbolic!(F; strict = false)
     KA.synchronize(F.inner.backend)
-    _tic!(:symbolic_total, t0)
     return ok
 end
 
@@ -3804,29 +3630,6 @@ function SDS.getparam(F::FusedSolver{T, INT}, name::AbstractString) where {T, IN
         # the replaced static pivots (#194), counted on the device at the phase boundary like the inertia
         name == "npivots" &&
             return INT(count(==(SDS.PIVOT_KIND_PERTURBED), view(F.inner.numeric.pivot_kind, 1:size(F, 1))))
-        if F.fp.p2bk
-            # 2×2 blocks in the stock layout: one host read of D and the pivot kinds
-            n = size(F, 1)
-            dh = Array(F.inner.numeric.d)
-            kh = Array(view(F.inner.numeric.pivot_kind, 1:n))
-            npos = 0; nneg = 0
-            for k in 1:n
-                if kh[k] == SDS.PIVOT_KIND_2X2_FIRST
-                    a, b, c2 = dh[k], dh[n + k], dh[k + 1]
-                    det = a * c2 - b * b
-                    if det < 0
-                        npos += 1; nneg += 1
-                    elseif a + c2 > 0
-                        npos += 2
-                    else
-                        nneg += 2
-                    end
-                elseif kh[k] != SDS.PIVOT_KIND_2X2_SECOND
-                    dh[k] > 0 ? (npos += 1) : dh[k] < 0 ? (nneg += 1) : nothing
-                end
-            end
-            return (INT(npos), INT(nneg))
-        end
         d = F.fp.p2 ? F.fp.dlam : view(F.inner.numeric.d, 1:size(F, 1))
         return (INT(count(>(zero(T)), d)), INT(count(<(zero(T)), d)))
     end
