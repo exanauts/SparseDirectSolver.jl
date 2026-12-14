@@ -269,7 +269,7 @@ function _factor_panel_c!(factor::AbstractVector{T}, stack::AbstractVector{T}, w
 end
 
 _check_ldlt_eltype(::Type{T}) where {T} = T <: LinearAlgebra.BlasFloat || (T <: AbstractFloat && isbitstype(T)) ||
-    throw(NotSupportedError("LDLᵀ/LDLᴴ supports BLAS element types only, got $T"))
+    throw(NotSupportedError("LDLᵀ/LDLᴴ supports the BLAS element types and real isbits AbstractFloat types, got $T"))
 
 """
     factorize!(numeric, symbolic, nzval; impl = :auto, opts = Options()) -> info::Int

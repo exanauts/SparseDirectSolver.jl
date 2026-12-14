@@ -234,7 +234,8 @@ _is_solver_eltype(::Type{T}) where {T} = T <: SOLVER_ELTYPES || (T <: AbstractFl
 
 function DirectSolver(A::CSR{T, INT}, structure, view; index = A.index) where {T, INT}
     _is_solver_eltype(T) ||
-        throw(NotSupportedError("element type $T is not supported; use Float32, Float64, ComplexF32 or ComplexF64"))
+        throw(NotSupportedError("element type $T is not supported; use Float32, Float64, ComplexF32, ComplexF64 or a " *
+                                "real isbits AbstractFloat type"))
     INT <: Union{Int32, Int64} || throw(NotSupportedError("index type $INT is not supported; use Int32 or Int64"))
     s = _structure(structure)
     v = _matrix_view(view)

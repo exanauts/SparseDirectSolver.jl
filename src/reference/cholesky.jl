@@ -20,7 +20,8 @@ function _check_reference_cholesky(S::Symbolic, ::Type{T}) where {T}
     T <: Complex && S.structure != STRUCTURE_HPD &&
         throw(InvalidValueError("complex Cholesky needs structure \"HPD\" (LLᴴ of a Hermitian matrix)"))
     (T <: LinearAlgebra.BlasFloat || (T <: AbstractFloat && isbitstype(T))) ||
-        throw(NotSupportedError("the reference Cholesky supports BLAS element types only, got $T"))
+        throw(NotSupportedError("the reference Cholesky supports the BLAS element types and real isbits AbstractFloat types, " *
+                                "got $T"))
     return nothing
 end
 

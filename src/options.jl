@@ -69,7 +69,9 @@ end
     default_pivot_epsilon(T) -> Float64
 
 Default `pivot_epsilon` for element type `T`, as in cuDSS: `1e-5` for
-`Float32`/`ComplexF32`, `1e-13` for `Float64`/`ComplexF64`.
+`Float32`/`ComplexF32`, `1e-13` for `Float64`/`ComplexF64`. For any other real
+`AbstractFloat` it is `eps(T)^(13/16)` (about `6e-12` for a double-word type of
+two `Float32`).
 """
 default_pivot_epsilon(::Type{Float32}) = 1.0e-5
 default_pivot_epsilon(::Type{Float64}) = 1.0e-13
