@@ -58,7 +58,7 @@ array types (host BLAS/LAPACK for `Array`s, cuBLAS/cuSOLVER for `CuArray`s).
 """ vendor_gemm!
 
 # Host arrays the CPU BLAS/LAPACK accept: plain matrices, the panel views
-# `reshape(view(buf, a:b), f, w)` and `view(A, i, j)` of host arrays or panels with
+# `_reshape_view(buf, a:b, f, w)` and `view(A, i, j)` of host arrays or panels with
 # `Int` or range indices (strided; `view(A, [1, 3], :)` is not and falls outside).
 # Backends whose arrays are `DenseArray`s (GPU arrays) must not reach host BLAS,
 # hence the explicit `Array` parent.

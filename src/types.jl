@@ -373,3 +373,11 @@ Base.convert(::Type{E}, x::AbstractString) where {E <: StringEnum} = _parse_spel
 Base.convert(::Type{E}, x::AbstractChar) where {E <: CharEnum} = _parse_spelling(E, x)
 Base.convert(::Type{String}, x::StringEnum) = _spelling(x)
 Base.convert(::Type{Char}, x::CharEnum) = _spelling(x)
+
+# `reshape(view(A, r), dims...)`, with `A` and the view kept alive until the reshaped array exists. A derived
+# device array is built from its source's reference, and on Metal a source that is a temporary can be finalized
+# before that reference is read ("Attempt to use a freed reference"; seen with element types that are structs).
+@inline function _reshape_view(A, r, dims::Vararg{Integer, N}) where {N}
+    v = view(A, r)
+    return GC.@preserve A v reshape(v, dims...)
+end

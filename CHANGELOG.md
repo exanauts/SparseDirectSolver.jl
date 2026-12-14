@@ -26,6 +26,14 @@ whose Report blocks hold the details and the measurements.
   and CUDA (`test/test_eltype_double.jl`); DoubleFloats is a test dependency
   only. Not tested on Metal or oneAPI.
 
+### Fixed
+
+- Metal: `reshape(view(A, r), dims...)` of a device array could raise
+  `ArgumentError: Attempt to use a freed reference` when the element type is a
+  struct, because the temporary view was finalized before the reshaped array
+  read its reference. The 15 such sites go through one helper that keeps the
+  view alive.
+
 ## [0.4.1] - 2026-11-17
 
 ### Added

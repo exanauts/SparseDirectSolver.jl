@@ -192,7 +192,7 @@ function _factor_panels_c_batched!(N::Numeric{T}, S::Symbolic, s::Int, j0::Int, 
     m = f - w
     k0 = Int(N.plan.members_host[j0])
     off = panel_offset(L.panel_ptr, s, k0, nb) - 1
-    P3 = reshape(view(N.factor, (off + 1):(off + f * w * count)), f, w, count)
+    P3 = _reshape_view(N.factor, (off + 1):(off + f * w * count), f, w, count)
     F11 = view(P3, 1:w, 1:w, :)
     ioff = (s - 1) * nb + k0 - 1                              # info of front s, member k0 (interleaved)
     ptrs = N.plan.vendor_ptrs[s]                              # (F11, F21) member pointers, or nothing
@@ -215,7 +215,7 @@ function _factor_panels_c_batched!(N::Numeric{T}, S::Symbolic, s::Int, j0::Int, 
     end
     c0 = L.cb_ptr[s]
     c0 > 0 || return nothing                                  # no parent: nothing to update
-    C = reshape(view(N.work, 1:(m * m * count)), m, m, count)
+    C = _reshape_view(N.work, 1:(m * m * count), m, m, count)
     gemm_strided_batched!(C, F21, F21, -one(T), zero(T); transB = 'C', impl = p.bgemm)
     pack_add!(N.stack, c0, N.work, m, N.members, j0 - 1, count, nb)
     return nothing
@@ -241,7 +241,7 @@ function _factor_panel_c!(factor::AbstractVector{T}, stack::AbstractVector{T}, w
                           info::AbstractVector{Int32}, s::Int, p0::Int, f::Int, w::Int, c0::Int,
                           p::NamedTuple, epsc::Real = 0.0, vendor_plan = nothing) where {T}
     m = f - w
-    P = reshape(view(factor, p0:(p0 + f * w - 1)), f, w)
+    P = _reshape_view(factor, p0:(p0 + f * w - 1), f, w)
     F11 = view(P, 1:w, 1:w)
     if epsc > 0
         # same-queue ordering covers every potrf impl (the CPU backend already ran
@@ -262,7 +262,7 @@ function _factor_panel_c!(factor::AbstractVector{T}, stack::AbstractVector{T}, w
     F21 = view(P, (w + 1):f, 1:w)
     _trsm_impl!(p.trsm, 'R', 'L', 'C', 'N', one(T), F11, F21)
     c0 > 0 || return nothing                                  # no parent: nothing to update
-    C = reshape(view(work, 1:(m * m)), m, m)
+    C = _reshape_view(work, 1:(m * m), m, m)
     _herk_impl!(p.herk, 'L', C, F21, -one(real(T)), zero(real(T)))
     pack_add!(stack, c0, work, m)
     return nothing

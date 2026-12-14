@@ -172,7 +172,7 @@ end
 function _ref_panel(sp::SupernodePartition, L::Layout, N::Numeric, s::Integer)
     f = sp.rowptr[s + 1] - sp.rowptr[s]
     w = snwidth(sp, s)
-    P = reshape(view(N.factor, L.panel_ptr[s]:(L.panel_ptr[s + 1] - 1)), f, w)
+    P = _reshape_view(N.factor, L.panel_ptr[s]:(L.panel_ptr[s + 1] - 1), f, w)
     below = view(snrows(sp, s), (w + 1):f)
     return f, w, sncols(sp, s), below, view(P, 1:w, 1:w), view(P, (w + 1):f, 1:w)
 end

@@ -509,17 +509,17 @@ function _factor_chunk_ldlt_c!(N::Numeric{T}, S::Symbolic, qa::Int, qe::Int, k::
             cb = m > 0 && L.cb_ptr[s] > 0
             if b <= cld(w, NB)
                 p0 = panel_offset(L.panel_ptr, s, k, nb)
-                P = reshape(view(N.factor, p0:(p0 + f * w - 1)), f, w)
+                P = _reshape_view(N.factor, p0:(p0 + f * w - 1), f, w)
                 lo, wo, _ = _ltc_offsets(f, m, NB, cb)
-                Lb = reshape(view(lw, (base + lo + 1):(base + lo + f * (NB + 1))), f, NB + 1)
-                Wb = reshape(view(lw, (base + wo + 1):(base + wo + f * (NB + 1))), f, NB + 1)
+                Lb = _reshape_view(lw, (base + lo + 1):(base + lo + f * (NB + 1)), f, NB + 1)
+                Wb = _reshape_view(lw, (base + wo + 1):(base + wo + f * (NB + 1)), f, NB + 1)
                 k1 = b * NB + 1                           # first column of the next block
                 if k1 <= w
                     _gemm_impl!(gimpl, 'N', tB, -one(T), view(Lb, k1:f, :), view(Wb, k1:w, :), one(T),
                                 view(P, k1:f, k1:w))
                 end
                 if cb
-                    C = reshape(view(lw, (base + 1):(base + m * m)), m, m)
+                    C = _reshape_view(lw, (base + 1):(base + m * m), m, m)
                     _gemm_impl!(gimpl, 'N', tB, -one(T), view(Lb, (w + 1):f, :), view(Wb, (w + 1):f, :),
                                 b == 1 ? zero(T) : one(T), C)
                 end
