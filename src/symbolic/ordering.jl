@@ -195,8 +195,18 @@ function _cliquetrees_perm(P::SymmetricPattern, alg)
     return Vector{Int}(order)
 end
 
+# An external nested dissection: a function `P::SymmetricPattern -> perm` (1-based, `perm[k]` the k-th
+# pivot) that replaces METIS for `:nd` when set. It sees the pattern the ordering is computed on, the
+# pair-compressed one included, so an external ordering keeps the 2×2 pivot pairs adjacent.
+const ND_HOOK = Ref{Any}(nothing)
+
 function _ordering_perm(P::SymmetricPattern, alg::Symbol, opts::Options)
     alg === :natural && return collect(1:P.n)
+    if alg === :nd && ND_HOOK[] !== nothing
+        perm = convert(Vector{Int}, ND_HOOK[](P))
+        (length(perm) == P.n && isperm(perm)) || throw(InvalidValueError("ND_HOOK returned no permutation of 1:$(P.n)"))
+        return perm
+    end
     alg === :amd && return _cliquetrees_perm(P, CliqueTrees.AMD())
     alg === :mmd && return _cliquetrees_perm(P, CliqueTrees.MMD())
     alg === :nd && return _cliquetrees_perm(P, _nd_algorithm(opts))
@@ -289,7 +299,9 @@ function compute_ordering(P::SymmetricPattern, opts::Options; T::Type = Float64,
         search && return _pair_ordering(P, a, opts, candidates)
         isempty(fixed_pairs) && return (a, _ordering_perm(P, a, opts), fixed_pairs, 0)
         Pc, gptr, members = compressed_pattern(P, fixed_pairs)
-        return (a, expand_permutation(_ordering_perm(Pc, a, opts), gptr, members), fixed_pairs, 0)
+        pc = _ordering_perm(Pc, a, opts)
+        pe = expand_permutation(pc, gptr, members)
+        return (a, pe, fixed_pairs, 0)
     end
     if requested === :user
         opts.user_perm === nothing && throw(InvalidValueError("alg = :user needs opts.user_perm"))

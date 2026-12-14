@@ -972,6 +972,16 @@ function run_fused!(fz, wg, Yv, s, inv11, inv_ptr, backend, det::Bool = false, p
     args = (Yv, N.factor, inv11, inv_ptr, fz.flist, fz.slist, fz.nsub, S.subtree_ptr, S.subtree_nodes, S.snparent,
             fz.arrived, fz.nchild, S.super_ptr, S.rowptr, S.rowval, S.front_ptr, S.front_nrows, S.front_ncols, Uv,
             S.child_ptr, S.child_list, S.relind_ptr, S.relind)
+    swg = SOLVE_SUB_WG[]
+    swg > 0 && _check_solve_workgroup(swg)
+    if swg > 0 && !det && fz.nsub > 0 && fz.nfused > 0
+        # the subtrees wait for nothing: their own launch, then the fronts, whose counters they have signalled
+        fwd2_kernel!(backend, swg)(args..., Val(swg), Val(false), N.piv, pvv; ndrange = swg * fz.nsub)
+        k(Yv, N.factor, inv11, inv_ptr, fz.flist, fz.slist, 0, S.subtree_ptr, S.subtree_nodes, S.snparent,
+          fz.arrived, fz.nchild, S.super_ptr, S.rowptr, S.rowval, S.front_ptr, S.front_nrows, S.front_ncols, Uv,
+          S.child_ptr, S.child_list, S.relind_ptr, S.relind, Val(wg), Val(false), N.piv, pvv; ndrange = wg * fz.nfused)
+        return nothing
+    end
     if det
         k(args..., Val(wg), Val(true), N.piv, pvv; ndrange = wg * (fz.nfused + fz.nsub))
     else
@@ -997,6 +1007,20 @@ function run_fused_bwd!(fz, wg, Yv, s, inv11, inv_ptr, backend, pvv::Val = Val(f
     end
     _check_solve_workgroup(wg)
     copyto!(fz.done, fz.done_base)
+    swg = SOLVE_SUB_WG[]
+    swg > 0 && _check_solve_workgroup(swg)
+    if swg > 0 && fz.nsub > 0 && fz.nfused > 0
+        # the fronts first; every parent of a subtree root is done when the subtrees start
+        bwd2_kernel!(backend, wg)(Yv, N.factor, inv11, inv_ptr, fz.flist, fz.slist, 0, S.subtree_ptr,
+                                  S.subtree_nodes, S.snparent, fz.done,
+                                  S.super_ptr, S.rowptr, S.rowval, S.front_ptr, S.front_nrows, S.front_ncols,
+                                  Val(wg), N.piv, pvv; ndrange = wg * fz.nfused)
+        bwd2_kernel!(backend, swg)(Yv, N.factor, inv11, inv_ptr, view(fz.flist, 1:0), fz.slist, fz.nsub, S.subtree_ptr,
+                                   S.subtree_nodes, S.snparent, fz.done,
+                                   S.super_ptr, S.rowptr, S.rowval, S.front_ptr, S.front_nrows, S.front_ncols,
+                                   Val(swg), N.piv, pvv; ndrange = swg * fz.nsub)
+        return nothing
+    end
     bwd2_kernel!(backend, wg)(Yv, N.factor, inv11, inv_ptr, fz.flist, fz.slist, fz.nsub, S.subtree_ptr,
                               S.subtree_nodes, S.snparent, fz.done,
                               S.super_ptr, S.rowptr, S.rowval, S.front_ptr, S.front_nrows, S.front_ncols,
@@ -1023,9 +1047,14 @@ end
 # the sweeps of `algo2_solve!` on the solve workspace `Y` (the permuted right-hand side in,
 # the permuted solution out): the part a CUDA graph replays (T34). The three parts are the
 # solve sub-phases of `solve_alg = "algo1"` ("solve_fwd", "solve_diag", "solve_bwd", T36)
-function algo2_sweeps!(s, inv11, inv_ptr, fz, det::Bool = false, piv::Bool = false)
+# > 0: the subtrees of the fused solve in their own launch with this workgroup size (their fronts are a few
+# columns wide), the fronts above them in a second launch. A workgroup size as `solve_workgroup` (a multiple of
+# 32 up to 256). Read at every eager solve; a solve replayed from a captured graph (`graph_max_n`) keeps the
+# launches of its capture, so a change takes effect there only with the next analysis.
+const SOLVE_SUB_WG = Ref(0)
+function algo2_sweeps!(s, inv11, inv_ptr, fz, det::Bool = false, piv::Bool = false, blocks::Bool = false)
     algo2_forward!(s, inv11, inv_ptr, fz, det, piv)
-    algo2_diagonal!(s, piv)
+    algo2_diagonal!(s, piv, blocks)
     algo2_backward!(s, inv11, inv_ptr, fz, piv)
     return nothing
 end
@@ -1094,15 +1123,16 @@ function _algo2_forward!(s, inv11, inv_ptr, fz, det::Bool, pvv::Val)
 end
 
 # the diagonal step between the unit-triangular sweeps of LDLᵀ: D⁻¹ on the first column of `Y`, 1×1
-# pivots by a broadcast or (`piv`: in-front pivoting, which may hold the 2×2 blocks of Bunch–Kaufman)
+# pivots by a broadcast or (`piv`: in-front pivoting, which may hold the 2×2 blocks of Bunch–Kaufman;
+# `blocks`: the static 2×2 pivots on the pairs of the ordering)
 # the stock diagonal sweep (one launch, in factor order, as the forward sweep leaves `Y`); nothing for
 # Cholesky
-function algo2_diagonal!(s, piv::Bool = false)
+function algo2_diagonal!(s, piv::Bool = false, blocks::Bool = false)
     S, N, ws = s.symbolic, s.numeric, s.workspace
     if SDS._is_ldlt_structure(S.structure)
         n = S.n
         Yv = vec(ws.Y)
-        if piv
+        if piv || blocks
             SDS.diagonal_sweep!(ws, S, N; nrhs = 1)
         elseif length(Yv) == n
             Yv ./= view(N.d, 1:n)
@@ -1174,6 +1204,7 @@ mutable struct FusedSolve{VT, VI, IF, FZ}
     gdet::Bool               # the deterministic_mode the graph was captured with
     current::Bool            # the inverses are those of the current factor (DirectSolver's bookkeeping)
     pivoted::Bool            # the factor has in-front pivoting (`set_pivoted!`, issue #167)
+    blocks::Bool             # the factor has static 2×2 pivots: the diagonal step solves the blocks of `pivot_kind`
 end
 
 # the fused solve of the analysis of `s` (a DirectSolver, or anything with its `symbolic`,
@@ -1200,7 +1231,7 @@ function fused_solve_plan(s; workgroup::Int, graph::Bool = false, all_segments::
     for (fzk, _) in segs
         bytes += sum(k -> _device_bytes(fzk[k]), keys(fzk))
     end
-    return FusedSolve(inv11, inv_ptr, invertf, (segs, true), bytes, graph, nothing, false, false, false)
+    return FusedSolve(inv11, inv_ptr, invertf, (segs, true), bytes, graph, nothing, false, false, false, false)
 end
 
 """
@@ -1226,14 +1257,15 @@ end
 # call per `det` runs eagerly (it compiles the kernels) and captures the graph, later calls replay it
 function fused_sweeps!(fs::FusedSolve, s, det::Bool)
     piv = fs.pivoted
+    blk = fs.blocks
     if fs.graph
         det == fs.gdet || (fs.gsolve = nothing)    # a graph is captured for one forward-sweep variant
         if fs.gsolve === nothing
-            algo2_sweeps!(s, fs.inv11, fs.inv_ptr, fs.fz, det, piv)
+            algo2_sweeps!(s, fs.inv11, fs.inv_ptr, fs.fz, det, piv, blk)
             inv11, inv_ptr, fz = fs.inv11, fs.inv_ptr, fs.fz
             backend = KA.get_backend(s.workspace.Y)
-            g = det ? SDS.capture_graph(backend, () -> algo2_sweeps!(s, inv11, inv_ptr, fz, true, piv)) :
-                      SDS.capture_graph(backend, () -> algo2_sweeps!(s, inv11, inv_ptr, fz, false, piv))
+            g = det ? SDS.capture_graph(backend, () -> algo2_sweeps!(s, inv11, inv_ptr, fz, true, piv, blk)) :
+                      SDS.capture_graph(backend, () -> algo2_sweeps!(s, inv11, inv_ptr, fz, false, piv, blk))
             fs.gsolve = something(g, false)
             fs.gdet = det
             return nothing
@@ -1243,7 +1275,7 @@ function fused_sweeps!(fs::FusedSolve, s, det::Bool)
             return nothing
         end
     end
-    algo2_sweeps!(s, fs.inv11, fs.inv_ptr, fs.fz, det, piv)
+    algo2_sweeps!(s, fs.inv11, fs.inv_ptr, fs.fz, det, piv, blk)
     return nothing
 end
 
@@ -1277,7 +1309,7 @@ _sv(ws, S, N) = (; symbolic = S, numeric = N, workspace = ws)
 SDS._fused_sweeps!(fs::FusedSolve, ws, S, N, det::Bool) = fused_sweeps!(fs, _sv(ws, S, N), det)
 SDS._fused_forward!(fs::FusedSolve, ws, S, N, det::Bool) =
     algo2_forward!(_sv(ws, S, N), fs.inv11, fs.inv_ptr, fs.fz, det, fs.pivoted)
-SDS._fused_diagonal!(fs::FusedSolve, ws, S, N) = algo2_diagonal!(_sv(ws, S, N), fs.pivoted)
+SDS._fused_diagonal!(fs::FusedSolve, ws, S, N) = algo2_diagonal!(_sv(ws, S, N), fs.pivoted, fs.blocks)
 SDS._fused_backward!(fs::FusedSolve, ws, S, N) =
     algo2_backward!(_sv(ws, S, N), fs.inv11, fs.inv_ptr, fs.fz, fs.pivoted)
 SDS._fused_solve_plan(s::SDS.DirectSolver) =
@@ -1379,20 +1411,81 @@ end
     return nothing
 end
 
+# static 2×2 pivots in a regime-A subtree (see the PANEL variant `_front_ldl_rot1!`): the front buffer holds
+# the whole front right-looking, so rows j, j+1 of the earlier columns and columns j, j+1 down to the last
+# row of the front are rotated in `buf`. pv[2], pv[3] carry the rotation between the two phases
+@inline function _subtree_ldl_rot1!(buf, ctl, pv, j, li, p2flag)
+    @inbounds if li == 1
+        RT = eltype(pv)
+        cs = one(RT); sn = zero(RT)
+        if ctl[SDS._ST_STATUS] == 0 && j < Int(ctl[SDS._ST_W]) && p2flag[Int(ctl[_SP_C0]) + j - 1] == Int32(1)
+            f = ctl[SDS._ST_F]
+            lf = ctl[SDS._ST_LF] - 1
+            a = real(buf[lf + SDS._packed(j, j, f)])
+            b = real(buf[lf + SDS._packed(j + 1, j, f)])
+            c2 = real(buf[lf + SDS._packed(j + 1, j + 1, f)])
+            if !iszero(b) && isfinite(a) && isfinite(b) && isfinite(c2)
+                tau = (c2 - a) / (2 * b)
+                t = (tau >= zero(RT) ? one(RT) : -one(RT)) / (abs(tau) + sqrt(one(RT) + tau * tau))
+                cs = one(RT) / sqrt(one(RT) + t * t)
+                sn = t * cs
+            end
+        end
+        pv[2] = cs
+        pv[3] = sn
+    end
+    return nothing
+end
+
+@inline function _subtree_ldl_rot2!(buf, ctl, pv, p2rot, j, li, ::Val{WG}) where {WG}
+    @inbounds begin
+        cs = pv[2]; sn = pv[3]
+        if !iszero(sn)
+            f = Int(ctl[SDS._ST_F])
+            lf = ctl[SDS._ST_LF] - 1
+            n1 = j - 1                      # earlier columns: rows j, j+1
+            n2 = f - j - 1                  # rows j+2..f of columns j, j+1
+            for q in li:WG:(n1 + n2)
+                if q <= n1
+                    ia = lf + SDS._packed(j, q, f); ib = lf + SDS._packed(j + 1, q, f)
+                else
+                    i = j + 1 + (q - n1)
+                    ia = lf + SDS._packed(i, j, f); ib = lf + SDS._packed(i, j + 1, f)
+                end
+                x = buf[ia]; y = buf[ib]
+                buf[ia] = cs * x - sn * y
+                buf[ib] = sn * x + cs * y
+            end
+            if li == 1
+                ia = lf + SDS._packed(j, j, f); ib = lf + SDS._packed(j + 1, j, f); ic = lf + SDS._packed(j + 1, j + 1, f)
+                a = buf[ia]; b = buf[ib]; c2 = buf[ic]
+                t = sn / cs
+                buf[ia] = a - t * b
+                buf[ic] = c2 + t * b
+                buf[ib] = zero(eltype(buf))
+                g = Int(ctl[_SP_C0]) + j - 1
+                p2rot[2 * g - 1] = cs
+                p2rot[2 * g] = sn
+            end
+        end
+    end
+    return nothing
+end
+
 @kernel function subtree_ldl_kernel!(factor, stack, info, d, piv, pivot_kind, @Const(nzval), @Const(amap),
                                      @Const(amap_ptr), @Const(amap_src), @Const(trees), bm, @Const(subtree_ptr),
                                      @Const(subtree_nodes), @Const(super_ptr), @Const(front_ptr),
                                      @Const(front_nrows), @Const(front_ncols), @Const(cb_ptr),
                                      @Const(local_front), @Const(local_cb), @Const(child_ptr),
                                      @Const(child_list), @Const(relind_ptr), @Const(relind), eps, @Const(psg),
-                                     ::Val{NE}, ::Val{WG}) where {NE, WG}
+                                     @Const(p2flag), p2rot, ::Val{NE}, ::Val{WG}, ::Val{P2}) where {NE, WG, P2}
     @uniform TT = eltype(factor)
     @uniform IT = eltype(subtree_nodes)
     li = @index(Local, Linear)
     G = @index(Group, Linear)
     buf = @localmem TT (NE,)
     ctl = @localmem IT (_SP_CTL,)
-    pv = @localmem TT (1,)
+    pv = @localmem TT (P2 ? 3 : 1,)
     li == 1 && SDS._subtree_begin!(ctl, trees, bm, subtree_ptr, G)
     @synchronize
     for k in 1:ctl[SDS._ST_COUNT]
@@ -1413,6 +1506,12 @@ end
             @synchronize
         end
         for j in 1:ctl[SDS._ST_W]
+            if P2
+                _subtree_ldl_rot1!(buf, ctl, pv, j, li, p2flag)
+                @synchronize
+                _subtree_ldl_rot2!(buf, ctl, pv, p2rot, j, li, Val(WG))
+                @synchronize
+            end
             _subtree_ldl_update!(buf, ctl, pv, j, li, SDS._mview(d, SDS._bm_gmember(bm, G), bm.nbatch),
                                  SDS._mview(piv, SDS._bm_gmember(bm, G), bm.nbatch),
                                  SDS._mview(pivot_kind, SDS._bm_gmember(bm, G), bm.nbatch), eps, psg, Val(WG))
@@ -1501,6 +1600,143 @@ end
     return nothing
 end
 
+# ---------------------------------------------------------------------------
+# static 2×2 pivots on the pairs of the ordering (narrow panels of the fused kernel): the pairs of the
+# matching (`matching_alg` "algo5"/"algo6"; without one `_fused_pairs!` sets `pivot_pairs = "none"` at
+# every analysis, so the ordering has no pair) or those of `SDS.GREEDY_PAIRS`. A pair of
+# adjacent columns (j, j+1) of a front is diagonalized by the Jacobi rotation J = [c s; -s c] of its
+# current 2×2 block: rows and columns j, j+1 of the front are rotated (the rows of the earlier panel
+# columns, the columns below the block down to the last row of the front), after which the two pivots
+# are the eigenvalues of the block, the entry between them is zero, and the unchanged 1×1 steps of the
+# no-pivot LDLᵀ eliminate the block exactly. Every later role of the front works on the rotated panel.
+# `p2_convert_kernel!` rotates the stored panel back after the factorization and writes the 2×2 block
+# to `d` and `pivot_kind`, so that the solve sees the stock layout of a factor with 2×2 pivots.
+# An eigenvalue of a pair below `pivot_epsilon` is replaced by the 1×1 step like any tiny pivot and counts
+# in "npivots" (the kinds before the conversion, `kinds0` of the plan). Its replacement takes the sign
+# requested by `pivot_sign` for the column position it sits in; that request was made for the pivot of
+# one row of the pair and has no meaning for an eigenvalue of the block (an indefinite one for a primal
+# and dual row), so with a nonzero `pivot_sign` the inertia of a pair with a replaced eigenvalue is the
+# requested one of its two positions, not that of the block.
+const STATIC_2X2 = Ref(true)            # consume the pairs of the ordering as 2×2 pivots (read when the plan is built)
+
+# thread 1: the rotation of the pair starting at column j, into rotl (c, s); (1, 0) when j starts no pair
+@inline function _front_ldl_rot1!(sh, st, rotl, j, v, li, front_ncols, g0, p2flag)
+    @inbounds if li == 1
+        RT = eltype(rotl)
+        cs = one(RT); sn = zero(RT)
+        if st[1] == Int32(0) && j < Int(front_ncols[v]) && p2flag[g0 + j] == Int32(1)
+            a = real(sh[SDS._packed(j, j, 64)])
+            b = real(sh[SDS._packed(j + 1, j, 64)])
+            c2 = real(sh[SDS._packed(j + 1, j + 1, 64)])
+            if !iszero(b) && isfinite(a) && isfinite(b) && isfinite(c2)
+                tau = (c2 - a) / (2 * b)
+                t = (tau >= zero(RT) ? one(RT) : -one(RT)) / (abs(tau) + sqrt(one(RT) + tau * tau))
+                cs = one(RT) / sqrt(one(RT) + t * t)
+                sn = t * cs
+            end
+        end
+        rotl[1] = cs
+        rotl[2] = sn
+    end
+    return nothing
+end
+
+# all threads: apply the rotation of rotl to rows and columns j, j+1 of the front (F₁₁ in `sh`, the rows
+# below it in the panel); thread 1 writes the diagonalized block and records the rotation
+@inline function _front_ldl_rot2!(sh, factor, rotl, p2rot, j, v, li, front_ptr, front_nrows, front_ncols, g0,
+                                  ::Val{WG}) where {WG}
+    @inbounds begin
+        cs = rotl[1]; sn = rotl[2]
+        if !iszero(sn)
+            w = Int(front_ncols[v]); f = Int(front_nrows[v]); p0 = Int(front_ptr[v])
+            n1 = j - 1                      # earlier panel columns: rows j, j+1
+            n2 = w - j - 1                  # rows j+2..w of columns j, j+1 (in sh)
+            n3 = f - w                      # rows below F11 of columns j, j+1 (in the panel)
+            for q in li:WG:(n1 + n2 + n3)
+                if q <= n1
+                    x = sh[SDS._packed(j, q, 64)]; y = sh[SDS._packed(j + 1, q, 64)]
+                    sh[SDS._packed(j, q, 64)] = cs * x - sn * y
+                    sh[SDS._packed(j + 1, q, 64)] = sn * x + cs * y
+                elseif q <= n1 + n2
+                    i = j + 1 + (q - n1)
+                    x = sh[SDS._packed(i, j, 64)]; y = sh[SDS._packed(i, j + 1, 64)]
+                    sh[SDS._packed(i, j, 64)] = cs * x - sn * y
+                    sh[SDS._packed(i, j + 1, 64)] = sn * x + cs * y
+                else
+                    i = w + (q - n1 - n2)
+                    ia = p0 + (j - 1) * f + i - 1
+                    ib = ia + f
+                    x = factor[ia]; y = factor[ib]
+                    factor[ia] = cs * x - sn * y
+                    factor[ib] = sn * x + cs * y
+                end
+            end
+            if li == 1
+                a = sh[SDS._packed(j, j, 64)]; b = sh[SDS._packed(j + 1, j, 64)]; c2 = sh[SDS._packed(j + 1, j + 1, 64)]
+                t = sn / cs
+                sh[SDS._packed(j, j, 64)] = a - t * b
+                sh[SDS._packed(j + 1, j + 1, 64)] = c2 + t * b
+                sh[SDS._packed(j + 1, j, 64)] = zero(eltype(sh))
+                p2rot[2 * (g0 + j) - 1] = cs
+                p2rot[2 * (g0 + j)] = sn
+            end
+        end
+    end
+    return nothing
+end
+
+# after the factorization: rotate the panels of the fronts in `fronts` back to the basis of the matrix
+# (L = Q L̃ Qᵀ, columns then rows) and write the 2×2 blocks J Λ Jᵀ to d and pivot_kind
+@kernel function p2_convert_kernel!(factor, d, pivot_kind, @Const(p2rot), @Const(fronts), @Const(super_ptr),
+                                    @Const(front_ptr), @Const(front_nrows), @Const(front_ncols), n,
+                                    ::Val{WG}) where {WG}
+    li = @index(Local, Linear)
+    G = @index(Group, Linear)
+    @inbounds begin
+        v = Int(fronts[G])
+        w = Int(front_ncols[v]); f = Int(front_nrows[v]); p0 = Int(front_ptr[v]); g0 = Int(super_ptr[v]) - 1
+        for i in li:WG:f                              # columns j, j+1 below the block
+            for j in 1:(w - 1)
+                sn = p2rot[2 * (g0 + j)]
+                if !iszero(sn) && i > j + 1
+                    cs = p2rot[2 * (g0 + j) - 1]
+                    ia = p0 + (j - 1) * f + i - 1
+                    ib = ia + f
+                    x = factor[ia]; y = factor[ib]
+                    factor[ia] = cs * x + sn * y
+                    factor[ib] = cs * y - sn * x
+                end
+            end
+        end
+        @synchronize
+        for k in li:WG:w                              # rows j, j+1 of the earlier columns
+            for j in (k + 1):(w - 1)
+                sn = p2rot[2 * (g0 + j)]
+                if !iszero(sn)
+                    cs = p2rot[2 * (g0 + j) - 1]
+                    ia = p0 + (k - 1) * f + j - 1
+                    x = factor[ia]; y = factor[ia + 1]
+                    factor[ia] = cs * x + sn * y
+                    factor[ia + 1] = cs * y - sn * x
+                end
+            end
+        end
+        @synchronize
+        for j in li:WG:(w - 1)
+            sn = p2rot[2 * (g0 + j)]
+            if !iszero(sn)
+                cs = p2rot[2 * (g0 + j) - 1]
+                l1 = d[g0 + j]; l2 = d[g0 + j + 1]
+                d[g0 + j] = cs * cs * l1 + sn * sn * l2
+                d[g0 + j + 1] = sn * sn * l1 + cs * cs * l2
+                d[n + g0 + j] = cs * sn * (l2 - l1)
+                pivot_kind[g0 + j] = SDS.PIVOT_KIND_2X2_FIRST
+                pivot_kind[g0 + j + 1] = SDS.PIVOT_KIND_2X2_SECOND
+            end
+        end
+    end
+end
+
 const ROLE_PANEL_B = Int8(1)
 const ROLE_PANEL_C = Int8(2)
 const ROLE_TRSM = Int8(3)
@@ -1549,7 +1785,8 @@ end
                                     @Const(wbase), wupd, wpdone2, wtrsml, wcbl, scap, epsc, d, @Const(super_ptr),
                                     @Const(pl_c), @Const(pl_q0), @Const(pl_q1), wcell, @Const(wcbase),
                                     @Const(psg), pivot_kind, gpiv, @Const(psgo), @Const(gperm), @Const(aux),
-                                    prm::SDS._LDLTDevice, ::Val{LDL}, ::Val{WG}, ::Val{PIV}) where {LDL, WG, PIV}
+                                    @Const(p2flag), p2rot,
+                                    prm::SDS._LDLTDevice, ::Val{LDL}, ::Val{WG}, ::Val{PIV}, ::Val{P2}) where {LDL, WG, PIV, P2}
     @uniform TT = eltype(factor)
     @uniform RT = real(eltype(factor))
     @uniform IT = eltype(front_ptr)
@@ -1559,6 +1796,7 @@ end
     st = @localmem Int32 (1,)
     piv = @localmem RT (1,)
     fscr = @localmem Int32 (1,)   # spin-backoff scratch (integer: no Float64 in kernels)
+    rotl = @localmem RT (2,)      # the rotation of the current 2×2 pair (P2)
     # PIV (pivot_type = 'D' on the narrow panels, issue #167): the control words, pivot slots and reduction lanes
     # of the stock pivot search (src/numeric/ldlt.jl); one entry each without pivoting
     ctl = @localmem IT (PIV ? SDS._LT_CTL : 1,)
@@ -1714,6 +1952,13 @@ end
                 li == 1 && (st[1] = Int32(ctl[SDS._ST_STATUS]))    # the failed assembled column, as stock
             else
                 for j in 1:w
+                    if LDL && P2
+                        _front_ldl_rot1!(sh, st, rotl, j, v, li, front_ncols, g0, p2flag)
+                        @synchronize
+                        _front_ldl_rot2!(sh, factor, rotl, p2rot, j, v, li, front_ptr, front_nrows, front_ncols, g0,
+                                         Val(WG))
+                        @synchronize
+                    end
                     if LDL
                         _front_ldl_update!(sh, st, piv, j, v, li, front_ncols, d, g0, epsc, psg, pivot_kind, Val(WG))
                     else
@@ -2286,9 +2531,11 @@ end
 
 # subtree launcher with a custom (sorted) list, local memory sized by eltype
 # (`psg`: the LDL plan's `pivot_sign` in factor-column order, `epsc` the LDL pivot epsilon; see `build_fused_plan`)
-function launch_subtrees_sorted!(N, S, nzval, list, lb, backend, ldl::Bool = false, epsc::Real = 0.0, psg = nothing)
+function launch_subtrees_sorted!(N, S, nzval, list, lb, backend, ldl::Bool = false, epsc::Real = 0.0, psg = nothing,
+                                 p2flag = nothing, p2rot = nothing)
     SDS._with_local_bytes(Int(lb)) do LBv
-        _sorted_subtree_launch(N, S, nzval, list, Val(ldl), LBv, Val(SDS.SUBTREE_WORKGROUP), backend, epsc, psg)
+        _sorted_subtree_launch(N, S, nzval, list, Val(ldl), LBv, Val(SDS.SUBTREE_WORKGROUP), backend, epsc, psg,
+                               p2flag, p2rot)
     end
 end
 
@@ -2312,7 +2559,8 @@ function _sorted_subtree_launch_pivoted(N::SDS.Numeric{T}, S, nzval, list, ::Val
     return nothing
 end
 function _sorted_subtree_launch(N::SDS.Numeric{T}, S, nzval, list, ::Val{LDL}, ::Val{LB}, ::Val{WG},
-                                backend, epsc::Real = 0.0, psg = nothing) where {T, LDL, LB, WG}
+                                backend, epsc::Real = 0.0, psg = nothing, p2flag = nothing,
+                                p2rot = nothing) where {T, LDL, LB, WG}
     bm = SDS.batch_map(N; first = 1)
     if LDL
         # the schedule sized the "S" budget classes with the LDLT reserve: match it
@@ -2320,8 +2568,9 @@ function _sorted_subtree_launch(N::SDS.Numeric{T}, S, nzval, list, ::Val{LDL}, :
         k!(N.factor, N.stack, N.info, N.d, N.piv, N.pivot_kind, nzval, S.amap, S.amap_ptr, S.amap_src,
            list, bm, S.subtree_ptr, S.subtree_nodes, S.super_ptr, S.front_ptr, S.front_nrows, S.front_ncols,
            S.cb_ptr, S.local_front, S.local_cb, S.child_ptr, S.child_list, S.relind_ptr, S.relind,
-           real(T)(epsc), psg, Val((LB - SDS.SUBTREE_LOCAL_RESERVE_LDLT) ÷ sizeof(T)), Val(WG);
-           ndrange = WG * length(list) * bm.nact)
+           real(T)(epsc), psg, p2flag === nothing ? S.super_ptr : p2flag, p2rot === nothing ? N.d : p2rot,
+           Val((LB - SDS.SUBTREE_LOCAL_RESERVE_LDLT) ÷ sizeof(T)), Val(WG),
+           Val(p2flag !== nothing); ndrange = WG * length(list) * bm.nact)
     else
         k! = SDS.subtree_cholesky_kernel!(backend, WG)
         k!(N.factor, N.stack, N.info, nzval, S.amap, S.amap_ptr, S.amap_src, list, bm, S.subtree_ptr,
@@ -2630,6 +2879,36 @@ function build_fused_plan(s; ldl::Bool = false, inkernel_wides::Union{Nothing, B
         plan.group_width[k] > 0 && continue
         append!(czero, Int32.(nodes[plan.group_first[k]:plan.group_last[k]]))
     end
+    # static 2×2 pivots: the adjacent pairs of the ordering inside the narrow fronts of the fused kernel
+    p2flag_h = zeros(Int32, S.n + 1)
+    p2fronts_h = Int32[]
+    if ldl && !pivot && STATIC_2X2[] && !isempty(s.ordering.pairs)
+        perm_h = Array(S.perm)
+        sptr = Array(S.super_ptr)
+        partner = zeros(Int, S.n)
+        for (i, j) in s.ordering.pairs
+            partner[i] = j
+            partner[j] = i
+        end
+        for v in 1:ns
+            (width_h[v] > 64 || width_h[v] < 2) && continue   # wide fronts keep 1×1 pivots
+            any2 = false
+            k = Int(sptr[v])
+            last = Int(sptr[v + 1]) - 1
+            while k < last
+                if partner[perm_h[k]] == perm_h[k + 1]
+                    p2flag_h[k] = 1
+                    any2 = true
+                    k += 2
+                else
+                    k += 1
+                end
+            end
+            any2 && push!(p2fronts_h, Int32(v))
+        end
+    end
+    p2 = !isempty(p2fronts_h)
+    SDS._log(SDS.LOG_DEBUG, () -> "fused plan: $(count(==(1), p2flag_h)) static 2x2 pivots in $(length(p2fronts_h)) fronts")
     nchild = Int32[chp[v + 1] - chp[v] for v in 1:ns]
     for v in 1:ns
         cnt = 0
@@ -2678,7 +2957,11 @@ function build_fused_plan(s; ldl::Bool = false, inkernel_wides::Union{Nothing, B
             sptr_h = Array(S.super_ptr),
             # pivot = true (issue #167): captured at plan build as pivot_epsilon (pivot_type, pivot_threshold,
             # pivot_sign); `pivv` the kernel's compile-time switch
-            piv = pivot, pivv = Val(pivot), prm, psgo)
+            piv = pivot, pivv = Val(pivot), prm, psgo,
+            # static 2×2 pivots on the pairs of the matching
+            p2, p2v = Val(p2), p2flag = _dvec(backend, p2flag_h), p2fronts = _dvec(backend, p2fronts_h),
+            p2rot = KA.zeros(backend, RT, p2 ? 2 * S.n : 2), dlam = KA.zeros(backend, T, p2 ? S.n : 1),
+            kinds0 = KA.zeros(backend, eltype(s.numeric.pivot_kind), p2 ? S.n : 1))
 end
 
 # the fused factorization of `nzval`; returns the info (one host read after the launches of
@@ -2721,11 +3004,18 @@ function refact_fused_launches!(s, nzval, fp)
     fill!(fp.wpd, Int32(0))
     copyto!(fp.wcb, fp.wcb_b)
     fp.nwcells > 0 && fill!(fp.wcell, Int32(0))
+    fp.p2 && fill!(fp.p2rot, zero(eltype(fp.p2rot)))
     for k in eachindex(plan.sub_first)
         if fp.piv
             launch_subtrees_pivoted!(N, S, nzval, fp.ssub[k], plan.sub_local[k], backend, fp.prm, fp.psgo)
         else
-            launch_subtrees_sorted!(N, S, nzval, fp.ssub[k], plan.sub_local[k], backend, fp.ldl, fp.pivot_eps, fp.psg)
+            if fp.p2
+                launch_subtrees_sorted!(N, S, nzval, fp.ssub[k], plan.sub_local[k], backend, fp.ldl, fp.pivot_eps,
+                                        fp.psg, fp.p2flag, fp.p2rot)
+            else
+                launch_subtrees_sorted!(N, S, nzval, fp.ssub[k], plan.sub_local[k], backend, fp.ldl, fp.pivot_eps,
+                                        fp.psg)
+            end
         end
     end
     fill!(fp.pcb, zero(eltype(fp.pcb)))
@@ -2746,7 +3036,8 @@ function refact_fused_launches!(s, nzval, fp)
                                              fp.scap, real(eltype(N.factor))(fp.pivot_eps), N.d,
                                              S.super_ptr, fp.pl_c, fp.pl_q0, fp.pl_q1, fp.wcell,
                                              fp.wcbase, fp.psg, N.pivot_kind, gpiv, psgo, gperm, aux,
-                                             fp.prm, fp.ldlv, fp.wgv, fp.pivv;
+                                             fp.p2flag, fp.p2rot,
+                                             fp.prm, fp.ldlv, fp.wgv, fp.pivv, fp.p2v;
                                              ndrange = fp.wgf * count)
         for v in gwides                              # host-wide fronts at the segment boundary
             if fp.ldl && fp.ldl_potrf
@@ -2757,6 +3048,16 @@ function refact_fused_launches!(s, nzval, fp)
             end
             signal_kernel!(backend, 32)(fp.cbd, fp.arrived, S.snparent, v; ndrange = 32)
         end
+    end
+    if fp.p2
+        # the pivots of the rotated pairs are the eigenvalues of their blocks: kept for the inertia, and the
+        # pivot kinds of the 1×1 steps for the count of the replaced pivots (the conversion writes the 2×2
+        # kinds over them, also over a replaced eigenvalue of a pair)
+        copyto!(fp.dlam, 1, N.d, 1, S.n)
+        copyto!(fp.kinds0, 1, N.pivot_kind, 1, S.n)
+        p2_convert_kernel!(backend, WGF)(N.factor, N.d, N.pivot_kind, fp.p2rot, fp.p2fronts, S.super_ptr,
+                                         S.front_ptr, S.front_nrows, S.front_ncols, S.n, Val(WGF);
+                                         ndrange = WGF * length(fp.p2fronts))
     end
     SDS.assemble_schur!(N, S, nzval)
     # the stats kernel ALSO reduces the per-front info into info[ns + 1], which
@@ -3117,6 +3418,7 @@ function _fused_symbolic!(F::FusedSolver{T}; strict::Bool = true) where {T}
     # sweep over the whole tree; with pivoting the sweeps apply the pivot order of the factor
     fs = fused_solve_plan(s; workgroup = t.solve_workgroup, graph = _graph_solve_ok(F))
     set_pivoted!(fs, pivot)
+    fs.blocks = fp.p2
     # the refinement workspace (residual map, residual, copy of the right-hand side) when the solve refines; the
     # stock solve above has allocated it then, `_refinement!` only returns it
     s.options.ir_n_steps > 0 && SDS._refinement!(s, 1)
@@ -3342,10 +3644,13 @@ function SDS.getparam(F::FusedSolver{T, INT}, name::AbstractString) where {T, IN
         F.stage >= SDS.STAGE_FACTORIZED ||
             throw(SDS.FactorizationError(0, "the data parameter \"$name\" needs the \"factorization\" phase"))
         F.ldl || return SDS.getparam(F.inner, name)   # Cholesky: the stats of the fused factorization
-        # the replaced static pivots (#194), counted on the device at the phase boundary like the inertia
+        # the replaced static pivots (#194), counted on the device at the phase boundary like the inertia; with
+        # static 2×2 pivots on the kinds before the conversion to the block layout, so that a replaced eigenvalue
+        # of a pair counts (one per replaced eigenvalue)
         name == "npivots" &&
-            return INT(count(==(SDS.PIVOT_KIND_PERTURBED), view(F.inner.numeric.pivot_kind, 1:size(F, 1))))
-        d = view(F.inner.numeric.d, 1:size(F, 1))
+            return INT(count(==(SDS.PIVOT_KIND_PERTURBED),
+                             F.fp.p2 ? F.fp.kinds0 : view(F.inner.numeric.pivot_kind, 1:size(F, 1))))
+        d = F.fp.p2 ? F.fp.dlam : view(F.inner.numeric.d, 1:size(F, 1))
         return (INT(count(>(zero(T)), d)), INT(count(<(zero(T)), d)))
     end
     name == "memory_estimates" && return _fused_memory_estimates(F)
