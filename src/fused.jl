@@ -973,6 +973,7 @@ function run_fused!(fz, wg, Yv, s, inv11, inv_ptr, backend, det::Bool = false, p
             fz.arrived, fz.nchild, S.super_ptr, S.rowptr, S.rowval, S.front_ptr, S.front_nrows, S.front_ncols, Uv,
             S.child_ptr, S.child_list, S.relind_ptr, S.relind)
     swg = SOLVE_SUB_WG[]
+    swg > 0 && _check_solve_workgroup(swg)
     if swg > 0 && !det && fz.nsub > 0 && fz.nfused > 0
         # the subtrees wait for nothing: their own launch, then the fronts, whose counters they have signalled
         fwd2_kernel!(backend, swg)(args..., Val(swg), Val(false), N.piv, pvv; ndrange = swg * fz.nsub)
@@ -1007,6 +1008,7 @@ function run_fused_bwd!(fz, wg, Yv, s, inv11, inv_ptr, backend, pvv::Val = Val(f
     _check_solve_workgroup(wg)
     copyto!(fz.done, fz.done_base)
     swg = SOLVE_SUB_WG[]
+    swg > 0 && _check_solve_workgroup(swg)
     if swg > 0 && fz.nsub > 0 && fz.nfused > 0
         # the fronts first; every parent of a subtree root is done when the subtrees start
         bwd2_kernel!(backend, wg)(Yv, N.factor, inv11, inv_ptr, fz.flist, fz.slist, 0, S.subtree_ptr,
@@ -1045,8 +1047,11 @@ end
 # the sweeps of `algo2_solve!` on the solve workspace `Y` (the permuted right-hand side in,
 # the permuted solution out): the part a CUDA graph replays (T34). The three parts are the
 # solve sub-phases of `solve_alg = "algo1"` ("solve_fwd", "solve_diag", "solve_bwd", T36)
-const SOLVE_SUB_WG = Ref(0)              # > 0: the subtrees of the fused solve in their own launch with this
-                                         # workgroup size (their fronts are a few columns wide), the fronts above in a second
+# > 0: the subtrees of the fused solve in their own launch with this workgroup size (their fronts are a few
+# columns wide), the fronts above them in a second launch. A workgroup size as `solve_workgroup` (a multiple of
+# 32 up to 256). Read at every eager solve; a solve replayed from a captured graph (`graph_max_n`) keeps the
+# launches of its capture, so a change takes effect there only with the next analysis.
+const SOLVE_SUB_WG = Ref(0)
 function algo2_sweeps!(s, inv11, inv_ptr, fz, det::Bool = false, piv::Bool = false, blocks::Bool = false)
     algo2_forward!(s, inv11, inv_ptr, fz, det, piv)
     algo2_diagonal!(s, piv, blocks)
@@ -1596,7 +1601,9 @@ end
 end
 
 # ---------------------------------------------------------------------------
-# static 2×2 pivots on the pairs of the matching (narrow panels of the fused kernel). A pair of
+# static 2×2 pivots on the pairs of the ordering (narrow panels of the fused kernel): the pairs of the
+# matching (`matching_alg` "algo5"/"algo6"; without one `_fused_pairs!` sets `pivot_pairs = "none"` at
+# every analysis, so the ordering has no pair) or those of `SDS.GREEDY_PAIRS`. A pair of
 # adjacent columns (j, j+1) of a front is diagonalized by the Jacobi rotation J = [c s; -s c] of its
 # current 2×2 block: rows and columns j, j+1 of the front are rotated (the rows of the earlier panel
 # columns, the columns below the block down to the last row of the front), after which the two pivots
@@ -1604,7 +1611,13 @@ end
 # no-pivot LDLᵀ eliminate the block exactly. Every later role of the front works on the rotated panel.
 # `p2_convert_kernel!` rotates the stored panel back after the factorization and writes the 2×2 block
 # to `d` and `pivot_kind`, so that the solve sees the stock layout of a factor with 2×2 pivots.
-const STATIC_2X2 = Ref(true)            # consume the pairs of the matching as 2×2 pivots
+# An eigenvalue of a pair below `pivot_epsilon` is replaced by the 1×1 step like any tiny pivot and counts
+# in "npivots" (the kinds before the conversion, `kinds0` of the plan). Its replacement takes the sign
+# requested by `pivot_sign` for the column position it sits in; that request was made for the pivot of
+# one row of the pair and has no meaning for an eigenvalue of the block (an indefinite one for a primal
+# and dual row), so with a nonzero `pivot_sign` the inertia of a pair with a replaced eigenvalue is the
+# requested one of its two positions, not that of the block.
+const STATIC_2X2 = Ref(true)            # consume the pairs of the ordering as 2×2 pivots (read when the plan is built)
 
 # thread 1: the rotation of the pair starting at column j, into rotl (c, s); (1, 0) when j starts no pair
 @inline function _front_ldl_rot1!(sh, st, rotl, j, v, li, front_ncols, g0, p2flag)
@@ -2947,7 +2960,8 @@ function build_fused_plan(s; ldl::Bool = false, inkernel_wides::Union{Nothing, B
             piv = pivot, pivv = Val(pivot), prm, psgo,
             # static 2×2 pivots on the pairs of the matching
             p2, p2v = Val(p2), p2flag = _dvec(backend, p2flag_h), p2fronts = _dvec(backend, p2fronts_h),
-            p2rot = KA.zeros(backend, RT, p2 ? 2 * S.n : 2), dlam = KA.zeros(backend, T, p2 ? S.n : 1))
+            p2rot = KA.zeros(backend, RT, p2 ? 2 * S.n : 2), dlam = KA.zeros(backend, T, p2 ? S.n : 1),
+            kinds0 = KA.zeros(backend, eltype(s.numeric.pivot_kind), p2 ? S.n : 1))
 end
 
 # the fused factorization of `nzval`; returns the info (one host read after the launches of
@@ -3036,8 +3050,11 @@ function refact_fused_launches!(s, nzval, fp)
         end
     end
     if fp.p2
-        # the pivots of the rotated pairs are the eigenvalues of their blocks: kept for the inertia
+        # the pivots of the rotated pairs are the eigenvalues of their blocks: kept for the inertia, and the
+        # pivot kinds of the 1×1 steps for the count of the replaced pivots (the conversion writes the 2×2
+        # kinds over them, also over a replaced eigenvalue of a pair)
         copyto!(fp.dlam, 1, N.d, 1, S.n)
+        copyto!(fp.kinds0, 1, N.pivot_kind, 1, S.n)
         p2_convert_kernel!(backend, WGF)(N.factor, N.d, N.pivot_kind, fp.p2rot, fp.p2fronts, S.super_ptr,
                                          S.front_ptr, S.front_nrows, S.front_ncols, S.n, Val(WGF);
                                          ndrange = WGF * length(fp.p2fronts))
@@ -3627,9 +3644,12 @@ function SDS.getparam(F::FusedSolver{T, INT}, name::AbstractString) where {T, IN
         F.stage >= SDS.STAGE_FACTORIZED ||
             throw(SDS.FactorizationError(0, "the data parameter \"$name\" needs the \"factorization\" phase"))
         F.ldl || return SDS.getparam(F.inner, name)   # Cholesky: the stats of the fused factorization
-        # the replaced static pivots (#194), counted on the device at the phase boundary like the inertia
+        # the replaced static pivots (#194), counted on the device at the phase boundary like the inertia; with
+        # static 2×2 pivots on the kinds before the conversion to the block layout, so that a replaced eigenvalue
+        # of a pair counts (one per replaced eigenvalue)
         name == "npivots" &&
-            return INT(count(==(SDS.PIVOT_KIND_PERTURBED), view(F.inner.numeric.pivot_kind, 1:size(F, 1))))
+            return INT(count(==(SDS.PIVOT_KIND_PERTURBED),
+                             F.fp.p2 ? F.fp.kinds0 : view(F.inner.numeric.pivot_kind, 1:size(F, 1))))
         d = F.fp.p2 ? F.fp.dlam : view(F.inner.numeric.d, 1:size(F, 1))
         return (INT(count(>(zero(T)), d)), INT(count(<(zero(T)), d)))
     end

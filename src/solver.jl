@@ -673,36 +673,36 @@ function _reorder!(solver::DirectSolver{T}) where {T}
         solver.ordering = compute_ordering(P, solver.options; T, pairs)
         solver.schur = nothing
     else
-    # matching and scaling (from the values of the first batch member); "G": the analysis runs on (Dr A Dc)[:, q]
-    m = compute_matching(solver.host_rowptr, solver.host_colval, _first_member(A), A.nrows, solver.structure,
-                         solver.options; view = _stored_view(solver), index = A.index)
-    solver.host_matching = m
-    solver.analysis_colval = m === nothing || m.symmetric ? solver.host_colval :
-                             matched_colval(m, solver.host_colval, A.index)
-    P = SymmetricPattern(solver.host_rowptr, solver.analysis_colval, A.nrows, solver.structure;
-                         view = _stored_view(solver), index = A.index, device = _device_backend(solver))
-    solver.host_pattern = P                 # reused by _symbolic! (same arrays, same analysis)
-    if solver.options.schur_mode == 1
-        # Schur complement mode: the Schur rows and columns last, no 2×2 pivot pairs
-        flags = schur_flags(solver.options.user_schur_indices, A.nrows)
-        solver.ordering = compute_schur_ordering(P, solver.options, flags; T)
-        rowptr, colval = schur_pattern(P, flags)
-        solver.schur = SchurState(flags, findall(flags), rowptr, colval, nothing, VIEW_FULL)
-    elseif m !== nothing && m.symmetric && matching_job(m.alg) == 5
-        # 2×2 pivot pairs ("S"/"H") from the cycles of the scaled symmetric matching (issue #67); jobs 1–4 (no
-        # scaling; job 1 ignores the values) keep the pairs of the analysis without matching
-        pairs = pairs_enabled(solver.structure, solver.options) ?
-                matching_pairs(m, solver.host_rowptr, solver.host_colval, _first_member(A), A.nrows, solver.structure,
-                               solver.options; view = _stored_view(solver), index = A.index) : Tuple{Int, Int}[]
-        solver.ordering = compute_ordering(P, solver.options; T, pairs)
-        solver.schur = nothing
-    else
-        # 2×2 pivot pairs ("S"/"H"): the only host copy of the values, at analysis (of the first batch member)
-        pp = analysis_pairs(P, solver.host_rowptr, solver.host_colval, _first_member(A), A.nrows, solver.structure,
-                            solver.options; view = _stored_view(solver), index = A.index)
-        solver.ordering = compute_ordering(P, solver.options; T, pp.pairs, pp.candidates)
-        solver.schur = nothing
-    end
+        # matching and scaling (from the values of the first batch member); "G": the analysis runs on (Dr A Dc)[:, q]
+        m = compute_matching(solver.host_rowptr, solver.host_colval, _first_member(A), A.nrows, solver.structure,
+                             solver.options; view = _stored_view(solver), index = A.index)
+        solver.host_matching = m
+        solver.analysis_colval = m === nothing || m.symmetric ? solver.host_colval :
+                                 matched_colval(m, solver.host_colval, A.index)
+        P = SymmetricPattern(solver.host_rowptr, solver.analysis_colval, A.nrows, solver.structure;
+                             view = _stored_view(solver), index = A.index, device = _device_backend(solver))
+        solver.host_pattern = P                 # reused by _symbolic! (same arrays, same analysis)
+        if solver.options.schur_mode == 1
+            # Schur complement mode: the Schur rows and columns last, no 2×2 pivot pairs
+            flags = schur_flags(solver.options.user_schur_indices, A.nrows)
+            solver.ordering = compute_schur_ordering(P, solver.options, flags; T)
+            rowptr, colval = schur_pattern(P, flags)
+            solver.schur = SchurState(flags, findall(flags), rowptr, colval, nothing, VIEW_FULL)
+        elseif m !== nothing && m.symmetric && matching_job(m.alg) == 5
+            # 2×2 pivot pairs ("S"/"H") from the cycles of the scaled symmetric matching (issue #67); jobs 1–4 (no
+            # scaling; job 1 ignores the values) keep the pairs of the analysis without matching
+            pairs = pairs_enabled(solver.structure, solver.options) ?
+                    matching_pairs(m, solver.host_rowptr, solver.host_colval, _first_member(A), A.nrows, solver.structure,
+                                   solver.options; view = _stored_view(solver), index = A.index) : Tuple{Int, Int}[]
+            solver.ordering = compute_ordering(P, solver.options; T, pairs)
+            solver.schur = nothing
+        else
+            # 2×2 pivot pairs ("S"/"H"): the only host copy of the values, at analysis (of the first batch member)
+            pp = analysis_pairs(P, solver.host_rowptr, solver.host_colval, _first_member(A), A.nrows, solver.structure,
+                                solver.options; view = _stored_view(solver), index = A.index)
+            solver.ordering = compute_ordering(P, solver.options; T, pp.pairs, pp.candidates)
+            solver.schur = nothing
+        end
     end
     solver.host_symbolic = solver.symbolic = solver.numeric = solver.workspace = solver.refinement = nothing
     solver.matching = solver.fsolve = nothing

@@ -456,24 +456,24 @@ end
                 SDS.Fused.STATIC_2X2[] = old
             end
         end
-        one = run(false)                                   # the pairs only shape the ordering
-        two = run(true)
-        npairs = length(two.F.inner.ordering.pairs)
+        r1x1 = run(false)                                   # the pairs only shape the ordering
+        r2x2 = run(true)
+        npairs = length(r2x2.F.inner.ordering.pairs)
         @test npairs > 0
-        @test one.info == 0 && two.info == 0
-        @test count(==(SDS.PIVOT_KIND_2X2_FIRST), one.kinds) == 0
-        @test one.npivots > 0
-        n2 = count(==(SDS.PIVOT_KIND_2X2_FIRST), two.kinds)
+        @test r1x1.info == 0 && r2x2.info == 0
+        @test count(==(SDS.PIVOT_KIND_2X2_FIRST), r1x1.kinds) == 0
+        @test r1x1.npivots > 0
+        n2 = count(==(SDS.PIVOT_KIND_2X2_FIRST), r2x2.kinds)
         @test 0 < n2 <= npairs
-        @test count(==(SDS.PIVOT_KIND_2X2_SECOND), two.kinds) == n2
-        @test all(k -> two.kinds[k] != SDS.PIVOT_KIND_2X2_FIRST || two.kinds[k + 1] == SDS.PIVOT_KIND_2X2_SECOND, 1:(n - 1))
-        @test two.npivots == 0
-        @test two.inertia == one.inertia
-        @test sum(two.inertia) == n
-        T == Float64 && @test two.res <= tol(T)
-        T == Float64 && @test two.res < one.res
+        @test count(==(SDS.PIVOT_KIND_2X2_SECOND), r2x2.kinds) == n2
+        @test all(k -> r2x2.kinds[k] != SDS.PIVOT_KIND_2X2_FIRST || r2x2.kinds[k + 1] == SDS.PIVOT_KIND_2X2_SECOND, 1:(n - 1))
+        @test r2x2.npivots == 0
+        @test r2x2.inertia == r1x1.inertia
+        @test sum(r2x2.inertia) == n
+        T == Float64 && @test r2x2.res <= tol(T)
+        T == Float64 && @test r2x2.res < r1x1.res
         # refactorization: the same values give the same factor and blocks; then new values
-        F = two.F
+        F = r2x2.F
         N = F.inner.numeric
         f1, d1 = to_host(N.factor), to_host(N.d)
         same = 0
@@ -489,7 +489,7 @@ end
         @test getparam(F, "info") == 0
         solve!(F, xd, bd; asynchronous = false)
         T == Float64 && @test relres(A2, to_host(xd), b) <= tol(T)
-        # a second solver without pairs between two solves of the first: each keeps its own diagonal step
+        # a second solver without pairs between r2x2 solves of the first: each keeps its own diagonal step
         G = FusedSolver(fused_matrix(backend, grid_kkt_matrix(T, 12, 12, 1.0)), "S", 'L')
         analyze!(G)
         factorize!(G)
@@ -544,6 +544,48 @@ end
         @test count(==(SDS.PIVOT_KIND_2X2_FIRST), paired.kinds) > 0
         @test paired.inertia == (nh, nj)
         @test paired.res <= tol(T)
+    end
+
+    # A replaced eigenvalue of a pair counts in "npivots". Each block [1 1; 1 0] is one pair (the zero diagonal is
+    # weak) with the eigenvalues (1 ± √5)/2; `pivot_epsilon = 0.9` replaces the smaller one (0.618 in magnitude) of
+    # every pair, and nothing else: the conversion to the 2×2 layout writes the block kinds over the kind of the
+    # replaced pivot, so the count comes from the kinds before it. With 1×1 pivots on the same pairs the pivots are
+    # 1 and -1 and none is replaced. Block diagonal, and the blocks coupled through their first rows
+    @testset "\"S\", static 2×2 pivots: a replaced eigenvalue of a pair counts ($label): $T" for T in eltypes_among((Float32, Float64)),
+                                                                                            (label, coupled) in (("block diagonal", false), ("coupled blocks", true))
+        m = 40
+        A = SparseMatrixCSC{T, Int}(kron(sparse(1.0I, m, m), sparse([1.0 1.0; 1.0 0.0])))
+        if coupled
+            for k in 1:(m - 1)
+                A[2k - 1, 2k + 1] = A[2k + 1, 2k - 1] = T(0.01)
+            end
+        end
+        Ad = fused_matrix(backend, A)
+        function run(static)
+            old = (SDS.Fused.STATIC_2X2[], SDS.GREEDY_PAIRS[])
+            SDS.Fused.STATIC_2X2[] = static
+            SDS.GREEDY_PAIRS[] = true
+            try
+                F = FusedSolver(Ad, "S", 'L')
+                setparam!(F, "matching_alg", "none")
+                setparam!(F, "pivot_epsilon", 0.9)
+                analyze!(F)
+                factorize!(F)
+                kinds = to_host(F.inner.numeric.pivot_kind)[1:(2m)]
+                return (; npairs = length(F.inner.ordering.pairs), n2 = count(==(SDS.PIVOT_KIND_2X2_FIRST), kinds),
+                        info = getparam(F, "info"), npivots = getparam(F, "npivots"), inertia = getparam(F, "inertia"))
+            finally
+                SDS.Fused.STATIC_2X2[], SDS.GREEDY_PAIRS[] = old
+            end
+        end
+        r1x1 = run(false)
+        r2x2 = run(true)
+        @test r1x1.npairs == m && r2x2.npairs == m
+        @test r1x1.info == 0 && r2x2.info == 0
+        @test r1x1.n2 == 0 && r1x1.npivots == 0
+        @test r2x2.n2 == m                                   # every pair is a 2×2 block of the factor
+        @test r2x2.npivots == m                              # and its replaced eigenvalue is counted
+        @test r2x2.inertia == (m, m) == r1x1.inertia
     end
 
     # #194: iterative refinement on the fused solve (ir_n_steps, read at every solve) with matching and pivot
