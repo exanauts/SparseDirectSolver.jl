@@ -171,7 +171,7 @@ function _factor_front_c!(N::Numeric{T}, S::Symbolic, s::Int, p::NamedTuple, eps
                 for j in j0:j1
                     k = Int(plan.members_host[j])
                     _chol_diag_clamp_kernel!(backend, 64)(N.factor, panel_offset(L.panel_ptr, s, k, nb),
-                                                          sc.rows[s], sc.width[s], real(T)(epsc);
+                                                          sc.rows[s], sc.width[s], _from_float64(real(T), epsc);
                                                           ndrange = sc.width[s])
                 end
             end
@@ -196,7 +196,7 @@ function _factor_panels_c_batched!(N::Numeric{T}, S::Symbolic, s::Int, j0::Int, 
     F11 = view(P3, 1:w, 1:w, :)
     ioff = (s - 1) * nb + k0 - 1                              # info of front s, member k0 (interleaved)
     ptrs = N.plan.vendor_ptrs[s]                              # (F11, F21) member pointers, or nothing
-    dmin = sqrt(real(T)(epsc))                                # epsilon floor (#127); 0 keeps today's check
+    dmin = sqrt(_from_float64(real(T), epsc))                                # epsilon floor (#127); 0 keeps today's check
     if p.bpotrf === :vendor && ptrs !== nothing
         vendor_potrf_batched_ptrs!('L', w, view(ptrs[1], k0:(k0 + count - 1)), f,
                                    view(N.info, (ioff + 1):(ioff + count)), count)
@@ -246,14 +246,14 @@ function _factor_panel_c!(factor::AbstractVector{T}, stack::AbstractVector{T}, w
     if epsc > 0
         # same-queue ordering covers every potrf impl (the CPU backend already ran
         # LAPACK straight after the assembly kernels before this PR): no host sync
-        _chol_diag_clamp_kernel!(KernelAbstractions.get_backend(factor), 64)(factor, p0, f, w, real(T)(epsc);
+        _chol_diag_clamp_kernel!(KernelAbstractions.get_backend(factor), 64)(factor, p0, f, w, _from_float64(real(T), epsc);
                                                                              ndrange = w)
     end
     # the clamp handles input-diagonal tininess; a pivot that becomes tiny DURING the
     # elimination is caught after the fact by the sqrt(epsilon) factor-diagonal floor
     # inside _potrf_info_impl!, reported through info (the potrf route DETECTS where the
     # kernel routes perturb -- either way MadNLP gets its regularization signal, #127)
-    dmin = sqrt(real(T)(epsc))
+    dmin = sqrt(_from_float64(real(T), epsc))
     # the offset-aware vendor potrf validates the pivots and folds its own status into `info[s]`
     mps = vendor_plan !== nothing && p.mps &&
           _offset_potrf_info!(KernelAbstractions.get_backend(factor), vendor_plan, info, s, F11, dmin)
@@ -268,7 +268,7 @@ function _factor_panel_c!(factor::AbstractVector{T}, stack::AbstractVector{T}, w
     return nothing
 end
 
-_check_ldlt_eltype(::Type{T}) where {T} = T <: LinearAlgebra.BlasFloat ||
+_check_ldlt_eltype(::Type{T}) where {T} = T <: LinearAlgebra.BlasFloat || (T <: AbstractFloat && isbitstype(T)) ||
     throw(NotSupportedError("LDLᵀ/LDLᴴ supports BLAS element types only, got $T"))
 
 """

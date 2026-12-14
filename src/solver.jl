@@ -228,9 +228,12 @@ mutable struct DirectSolver{T, INT, M <: CSR{T, INT}, B <: KernelAbstractions.Ba
 end
 
 const SOLVER_ELTYPES = Union{Float32, Float64, ComplexF32, ComplexF64}
+# other real isbits float types (e.g. the double-word DoubleFloats.GPUDouble32) take the KernelAbstractions
+# dense kernels
+_is_solver_eltype(::Type{T}) where {T} = T <: SOLVER_ELTYPES || (T <: AbstractFloat && isbitstype(T))
 
 function DirectSolver(A::CSR{T, INT}, structure, view; index = A.index) where {T, INT}
-    T <: SOLVER_ELTYPES ||
+    _is_solver_eltype(T) ||
         throw(NotSupportedError("element type $T is not supported; use Float32, Float64, ComplexF32 or ComplexF64"))
     INT <: Union{Int32, Int64} || throw(NotSupportedError("index type $INT is not supported; use Int32 or Int64"))
     s = _structure(structure)
@@ -585,7 +588,7 @@ function _matching_state(solver::DirectSolver{T, INT}, Sh::Symbolic, Sd::Symboli
     R = real(T)
     be = solver.backend
     cperm = m.symmetric ? Sd.perm : _index_vector(be, m.perm[Sh.perm], INT, :perm_matching)
-    dev(x) = (y = KernelAbstractions.allocate(be, R, length(x)); copyto!(y, R.(x)); y)
+    dev(x) = (y = KernelAbstractions.allocate(be, R, length(x)); copyto!(y, _from_float64.(R, x)); y)
     io = SolveScaling(Sd.perm, cperm, dev(m.rscale), dev(m.cscale))
     weights = dev(entry_scaling(m, solver.host_rowptr, solver.host_colval, solver.A.nrows; index = solver.A.index))
     values = KernelAbstractions.zeros(be, T, length(solver.A.nzval))
@@ -823,7 +826,7 @@ function _solve_phase!(solver::DirectSolver, p::Phase, X::AbstractVecOrMat, B::A
     _set_members!(solver)
     ws = _workspace!(solver, nu)
     bm = batch_map(N; nrhs)
-    det = opts.deterministic_mode == 1
+    det = opts.deterministic_mode == 1 || !ws.atomic   # no atomic add on the element type: atomic-free sweeps
     cj = solve_conjugated(solver.structure, eltype(ws), solver.A.transposed, opts.solve_mode)
     tm = solve_transposed(solver.structure, solver.A.transposed, opts.solve_mode)   # LU: solve with Mᵀ
     S.schedule.schur > 0 && return _schur_solve_phase!(solver, p, X, B, transposed, nrhs, ws, bm, det, cj, tm)
@@ -1105,7 +1108,7 @@ function getparam(solver::DirectSolver, name::AbstractString)
         m === nothing && throw(InvalidValueError("the data parameter \"$name\" needs matching " *
                                                  "(matching_alg ≠ \"default\" at the analysis)"))
         name == "perm_matching" && return copy(m.perm)
-        return Vector{real(eltype(solver))}(name == "scale_row" ? m.rscale : m.cscale)
+        return _from_float64.(real(eltype(solver)), name == "scale_row" ? m.rscale : m.cscale)
     end
     if name == "diag"
         _need_stage(solver, STAGE_FACTORIZED, name)

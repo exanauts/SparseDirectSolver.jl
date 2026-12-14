@@ -44,7 +44,7 @@ function _lu_device_params(S::Symbolic, ::Type{T}, opts::Options) where {T}
     S.structure == STRUCTURE_GENERAL ||
         throw(InvalidValueError("LU needs structure \"G\", got \"$(convert(String, S.structure))\""))
     R = real(T)
-    return _LUDevice{R}(lu_pivoting(opts.pivot_type), R(opts.pivot_threshold), R(resolved_pivot_epsilon(opts, R)),
+    return _LUDevice{R}(lu_pivoting(opts.pivot_type), _from_float64(R, opts.pivot_threshold), _from_float64(R, resolved_pivot_epsilon(opts, R)),
                         opts.pivot_epsilon_alg == PIVOT_EPSILON_SCALED)
 end
 

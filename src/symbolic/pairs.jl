@@ -89,11 +89,12 @@ function pivot_candidates(P::SymmetricPattern, rowptr::AbstractVector{<:Integer}
     end
     w = abs.(wval)
     R = eltype(w)
+    τ = _from_float64(R, tolerance)
     amax = zeros(R, n)
     candidate = falses(n)
     for i in 1:n
         amax[i] = maximum(p -> w[p], P.colptr[i]:(P.colptr[i + 1] - 1); init = zero(R))
-        candidate[i] = !dpresent[i] || abs(dval[i]) <= tolerance * amax[i]
+        candidate[i] = !dpresent[i] || abs(dval[i]) <= τ * amax[i]
     end
     return PairCandidates{R}(candidate, w, amax)
 end
@@ -290,7 +291,8 @@ function zero_pivot_pairs!(pairs::Vector{Tuple{Int, Int}}, cands::PairCandidates
         inpair[a] = inpair[b] = true
     end
     pos = invperm(perm)
-    eligible(i, p) = !inpair[P.rowval[p]] && w[p] > 0 && w[p] >= u * amax[i]
+    ur = _from_float64(eltype(amax), u)
+    eligible(i, p) = !inpair[P.rowval[p]] && w[p] > 0 && w[p] >= ur * amax[i]
     nfree(i) = count(p -> eligible(i, p), P.colptr[i]:(P.colptr[i + 1] - 1))
     order = sortperm(collect(zip([nfree(i) for i in zs], [pos[i] for i in zs])))
     added = unmatched = 0

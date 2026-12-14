@@ -5,6 +5,27 @@ All notable changes to SparseDirectSolver.jl are listed here. The format follows
 [Semantic Versioning](https://semver.org/). Task ids (`TNN`) refer to `TASKS.md`,
 whose Report blocks hold the details and the measurements.
 
+## [Unreleased]
+
+### Added
+
+- Real element types outside the BLAS floats: `DirectSolver`, `FusedSolver` and
+  `KKTSolver` accept any `isbits` `AbstractFloat`, which the KernelAbstractions
+  dense kernels factor. The case in view is a double-word type of two `Float32`
+  such as `DoubleFloats.GPUDouble32`, the software double precision of devices
+  without `Float64`. Such a type has no constructor from `Float64`, no promotion
+  with it and no atomics, so: the options, which are stored as `Float64`, reach
+  the kernels through one conversion built from two `Float32` words (exact to
+  about 48 bits; a magnitude beyond `floatmax(Float32)` becomes infinite); the
+  Bunch–Kaufman constant is computed in the element type; and the fused solve
+  takes the atomic-free forward sweep of `deterministic_mode = 1` and reads the
+  results of other workgroups with a plain load wherever the backend has no
+  atomic add for the element type (the `atomic_add` capability). `Float32` and
+  `Float64` keep their code paths. `default_pivot_epsilon(T)` is
+  `eps(T)^(13/16)` for such a type. Tested with `GPUDouble32` on the CPU backend
+  and CUDA (`test/test_eltype_double.jl`); DoubleFloats is a test dependency
+  only. Not tested on Metal or oneAPI.
+
 ## [0.4.1] - 2026-11-17
 
 ### Added

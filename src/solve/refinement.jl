@@ -601,7 +601,7 @@ function fgmres_refine!(X::AbstractVecOrMat, B::AbstractVecOrMat, W::RefinementW
         rel = _max_relative_residual(norms, ncols)
         _log(LOG_DEBUG, () -> "fgmres refinement: initial relative residual $rel")
         rel <= tol && return 0
-        atol = R(tol) * _min_rhs_norm(norms, ncols)
+        atol = _from_float64(R, tol) * _min_rhs_norm(norms, ncols)
     end
     A = RefinementOperator(W, nzval, S.n, ncols, bm, conjugate, _map_row_offset(W, transpose_matrix))
     P = FactorPreconditioner(ws, S, N, nrhs, ncols, conjugate, deterministic, interrupt, transpose_matrix, scaling,

@@ -321,7 +321,7 @@ function _launch_subtrees!(N::Numeric{T}, S::Symbolic, nzval, first, count, epsc
     kernel! = subtree_cholesky_kernel!(KernelAbstractions.get_backend(N.factor), WG)
     kernel!(N.factor, N.stack, N.info, nzval, S.amap, S.amap_ptr, S.amap_src, S.group_nodes, bm,
             S.subtree_ptr, S.subtree_nodes, S.front_ptr, S.front_nrows, S.front_ncols, S.cb_ptr, S.local_front,
-            S.local_cb, S.child_ptr, S.child_list, S.relind_ptr, S.relind, real(T)(epsc),
+            S.local_cb, S.child_ptr, S.child_list, S.relind_ptr, S.relind, _from_float64(real(T), epsc),
             Val((LB - SUBTREE_LOCAL_RESERVE) ÷ sizeof(T)), Val(WG); ndrange = WG * count * bm.nact)
     return nothing
 end

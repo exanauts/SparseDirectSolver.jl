@@ -44,7 +44,8 @@ cuDSS and what is not there. The changes are in [`CHANGELOG.md`](CHANGELOG.md).
 | CPU | nothing (KernelAbstractions `CPU()`) | KernelAbstractions kernels | CI |
 
 Element types `Float32`, `Float64`, `ComplexF32`, `ComplexF64` (Metal:
-`Float32`); index types `Int32` and `Int64`. Unsupported structures, phases
+`Float32`), and other real `isbits` `AbstractFloat` types such as the double-word
+`DoubleFloats.GPUDouble32` (tested on the CPU backend and CUDA); index types `Int32` and `Int64`. Unsupported structures, phases
 and parameters raise `NotSupportedError`; there is no silent fallback.
 
 ## What it does

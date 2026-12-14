@@ -317,6 +317,13 @@ end
 const IB = 32
 const INVWG = 128
 
+# A read of another workgroup's result after a dependency-counter wait: an atomic read (an add of zero), so
+# it bypasses caches that are not coherent across workgroups. An element type that is not primitive (a
+# double-word type of two `Float32`, for devices without `Float64`) has no atomics: it is read with a plain
+# load, which the atomic read of the counter orders after the store.
+@generated _coherent_read(Y, i) = isprimitivetype(eltype(Y)) ? :(Atomix.@atomic Y[i] += zero(eltype(Y))) :
+                                                              :(@inbounds Y[i])
+
 @kernel function invert_blocked_kernel!(inv11, @Const(factor), @Const(inv_ptr), @Const(pv), @Const(pj),
                                         @Const(front_ptr), @Const(front_nrows), @Const(front_ncols),
                                         ::Val{WGV}) where {WGV}
@@ -570,7 +577,7 @@ end
                          relind_ptr, relind, li, Val(WGV), yb)
         else
             for kk in li:WGV:w                      # coherent read of the front's columns
-                yb[kk] = Atomix.@atomic Y[c0 + kk] += zero(TT)
+                yb[kk] = _coherent_read(Y, c0 + kk)
             end
         end
         @synchronize
@@ -701,7 +708,7 @@ end
         while i0 <= f                               # chunked coherent gather of ancestor solutions
             ii = i0 + li - 1
             if ii <= f
-                xb[li] = Atomix.@atomic Y[Int(rowval[rp + ii])] += zero(TT)
+                xb[li] = _coherent_read(Y, Int(rowval[rp + ii]))
             end
             @synchronize
             m = min(WGV, f - i0 + 1)
@@ -2320,13 +2327,13 @@ function _sorted_subtree_launch(N::SDS.Numeric{T}, S, nzval, list, ::Val{LDL}, :
         k!(N.factor, N.stack, N.info, N.d, N.piv, N.pivot_kind, nzval, S.amap, S.amap_ptr, S.amap_src,
            list, bm, S.subtree_ptr, S.subtree_nodes, S.super_ptr, S.front_ptr, S.front_nrows, S.front_ncols,
            S.cb_ptr, S.local_front, S.local_cb, S.child_ptr, S.child_list, S.relind_ptr, S.relind,
-           real(T)(epsc), psg, Val((LB - SDS.SUBTREE_LOCAL_RESERVE_LDLT) ÷ sizeof(T)), Val(WG);
+           SDS._from_float64(real(T), epsc), psg, Val((LB - SDS.SUBTREE_LOCAL_RESERVE_LDLT) ÷ sizeof(T)), Val(WG);
            ndrange = WG * length(list) * bm.nact)
     else
         k! = SDS.subtree_cholesky_kernel!(backend, WG)
         k!(N.factor, N.stack, N.info, nzval, S.amap, S.amap_ptr, S.amap_src, list, bm, S.subtree_ptr,
            S.subtree_nodes, S.front_ptr, S.front_nrows, S.front_ncols, S.cb_ptr, S.local_front, S.local_cb,
-           S.child_ptr, S.child_list, S.relind_ptr, S.relind, real(T)(epsc),
+           S.child_ptr, S.child_list, S.relind_ptr, S.relind, SDS._from_float64(real(T), epsc),
            Val((LB - SDS.SUBTREE_LOCAL_RESERVE) ÷ sizeof(T)), Val(WG); ndrange = WG * length(list) * bm.nact)
     end
     return nothing
@@ -2388,7 +2395,7 @@ function build_fused_plan(s; ldl::Bool = false, inkernel_wides::Union{Nothing, B
     psgo = pivot ? (ps === nothing ? KA.zeros(backend, Int8, max(S.n, 1)) : _dvec(backend, Int8.(ps))) :
                    KA.zeros(backend, Int8, 1)
     prm = SDS._LDLTDevice{RT, true}(pivot ? SDS._LT_PIVOT_DIAGONAL : SDS._LT_PIVOT_NONE,
-                                     RT(s.options.pivot_threshold), RT(pivot_eps), false)
+                                     SDS._from_float64(RT, s.options.pivot_threshold), SDS._from_float64(RT, pivot_eps), false)
     nodes = S.schedule.group_nodes
     rows_h = S.schedule.rows
     width_h = S.schedule.width
@@ -2743,7 +2750,7 @@ function refact_fused_launches!(s, nzval, fp)
                                              S.snparent, S.front_ptr, S.front_nrows, S.front_ncols,
                                              S.cb_ptr, S.child_ptr, S.child_list, S.relind_ptr, S.relind,
                                              Int32(base), fp.wbase, fp.wupd, fp.wpd, fp.wtl, fp.wcb,
-                                             fp.scap, real(eltype(N.factor))(fp.pivot_eps), N.d,
+                                             fp.scap, SDS._from_float64(real(eltype(N.factor)), fp.pivot_eps), N.d,
                                              S.super_ptr, fp.pl_c, fp.pl_q0, fp.pl_q1, fp.wcell,
                                              fp.wcbase, fp.psg, N.pivot_kind, gpiv, psgo, gperm, aux,
                                              fp.prm, fp.ldlv, fp.wgv, fp.pivv;
@@ -3208,7 +3215,9 @@ function _fused_solve!(F::FusedSolver, X, B)
     x = _fused_rhs(F, X, "X")
     b = _fused_rhs(F, B, "B")
     s = F.inner
-    det = o.deterministic_mode == 1               # read at every solve, as DirectSolver does
+    # read at every solve, as DirectSolver does; the atomic-free forward sweep is forced where kernels cannot
+    # add atomically to the element type (the `atomic_add` capability the solve workspace holds)
+    det = o.deterministic_mode == 1 || !s.workspace.atomic
     F.fs.graph = _graph_solve_ok(F)               # the tuning may change between solves
     # the solve driver of solve_alg = "algo1" (T36), with the matching's permutations and scalings (no extra
     # launch: they are applied inside the two permutation kernels)
