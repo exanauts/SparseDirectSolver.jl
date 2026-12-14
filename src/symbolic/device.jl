@@ -69,7 +69,8 @@ The `SymmetricPattern` arrays (1-based, sorted, deduplicated, no diagonal)
 of the stored entries, built on `backend`. `rowptr`/`colval` are host or
 device vectors with base `index`.
 """
-# a key equal to its predecessor (a duplicate, from a 'F' view or a repeated stored entry) becomes a dropped key
+# a key equal to its predecessor (a repeated stored entry: the device route never gets a 'F' view,
+# `device_maps_supported`) becomes a dropped key
 @kernel function _pattern_dups_kernel!(dup, @Const(keys))
     i = @index(Global)
     @inbounds dup[i] = i > 1 && keys[i] == keys[i - 1]
@@ -85,9 +86,9 @@ end
     i = @index(Global)
     @inbounds begin
         k = keys[i]
-        rowval[i] = Int32(k & 0xffffffff)
+        rowval[i] = eltype(rowval)(k & 0xffffffff)
         j = Int(k >> 32)
-        (i == 1 || (keys[i - 1] >> 32) != (k >> 32)) && (colfirst[j] = Int32(i))
+        (i == 1 || (keys[i - 1] >> 32) != (k >> 32)) && (colfirst[j] = eltype(colfirst)(i))
     end
 end
 
@@ -114,8 +115,9 @@ function device_symmetric_pattern(backend, rowptr, colval, n::Integer, view, ind
     colptr = Vector{Int}(undef, n + 1)
     colptr[n + 1] = nvalid + 1
     nvalid == 0 && (fill!(colptr, 1); return colptr, Int[])
-    drow = KernelAbstractions.allocate(backend, Int32, nvalid)
-    dfirst = KernelAbstractions.zeros(backend, Int32, n)
+    drow = KernelAbstractions.allocate(backend, Int32, nvalid)    # rows ≤ n, which `device_maps_supported` bounds
+    # first positions up to `nvalid` ≤ 2 nnz, which Int32 may not hold
+    dfirst = KernelAbstractions.zeros(backend, nvalid + 1 <= typemax(Int32) ? Int32 : Int64, n)
     _pattern_split_kernel!(backend)(drow, dfirst, keys; ndrange = nvalid)
     rowval = Vector{Int}(Array(drow))
     hfirst = Array(dfirst)

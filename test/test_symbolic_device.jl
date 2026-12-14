@@ -35,6 +35,24 @@
         @test cp_d == Ph.colptr
         @test rv_d == Ph.rowval
     end
+    # repeated stored entries (the same column twice in a row): the device route drops the duplicate keys, as the
+    # host route does; the pattern is that of the matrix without the repeats
+    for (view, rows) in (('L', [[1], [1, 1, 2], [2, 3], [1, 3, 3, 4], [2, 4, 5]]),
+                         ('U', [[1, 2, 2, 4], [2, 3, 5], [3, 4, 4], [4, 5], [5]]))
+        n = 5
+        rowptr = cumsum([1; length.(rows)])
+        colval = reduce(vcat, rows)
+        @test !allunique(colval[rowptr[2]:(rowptr[3] - 1)]) || !allunique(colval[rowptr[1]:(rowptr[2] - 1)])
+        Ph = SDS.SymmetricPattern(rowptr, colval, n, "SPD"; view, index = 'O')
+        cp_d, rv_d = SDS.device_symmetric_pattern(backend, rowptr, colval, n, view, 'O')
+        @test cp_d == Ph.colptr
+        @test rv_d == Ph.rowval
+        A = sparse(reduce(vcat, [fill(r, length(c)) for (r, c) in enumerate(rows)]), colval, 1.0, n, n)
+        A = A + A'
+        ref = SDS.SymmetricPattern(SDS.CSR(A), "SPD"; view = 'F')
+        @test (cp_d, rv_d) == (ref.colptr, ref.rowval)
+        @test length(rv_d) < 2 * (length(colval) - n)  # the repeats were dropped (every row stores its diagonal)
+    end
     # end-to-end: an analyzed solver's stored maps equal the host originals
     # recomputed from its own state (on GPU backends the stored maps came
     # through the device route; on the CPU backend this is a host identity)

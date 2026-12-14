@@ -340,3 +340,180 @@ end
                                                                    etree_hint = (parent[1:(end - 1)], post, counts))
     end
 end
+
+# #211: twin compression of the nested dissection. Classes, quotient and weights against a brute-force oracle on
+# the dense closed neighborhoods; a pattern without closed twins (a star: its leaves are open twins) keeps the
+# CliqueTrees permutation; with twins every class is consecutive and increasing in the permutation, and the fill
+# does not depend on the order inside a class
+function brute_twin_classes(P)
+    n = P.n
+    closed = [Set{Int}([v; collect(SDS.neighbors(P, v))]) for v in 1:n]
+    class = zeros(Int, n)
+    nc = 0
+    for u in 1:n
+        class[u] == 0 || continue
+        nc += 1
+        class[u] = nc
+        for v in (u + 1):n
+            class[v] == 0 && v in closed[u] && closed[u] == closed[v] && (class[v] = nc)
+        end
+    end
+    return class, nc
+end
+
+function brute_twin_quotient(P, class, nc)
+    adj = falses(nc, nc)
+    for v in 1:P.n, i in SDS.neighbors(P, v)
+        class[i] == class[v] || (adj[class[i], class[v]] = true)
+    end
+    weights = [count(==(c), class) for c in 1:nc]
+    return adj, weights
+end
+
+twin_pattern(A) = SDS.SymmetricPattern(SDS.CSR(A), "SPD"; view = 'F')
+
+# the dense block K₄ on 4:7 hangs off vertex 3 of the path 1–2–3 (a pendant clique), relabeled by a permutation
+# so that the classes are not contiguous in the vertex numbering; `kron(grid, K₃)` (every grid vertex blown up
+# into a clique of three: all vertices have two twins); random graphs blown up the same way
+function pendant_clique(p)
+    n = 7
+    I_, J_ = Int[], Int[]
+    edges = [(1, 2), (2, 3), [(3, v) for v in 4:7]..., [(u, v) for u in 4:7 for v in (u + 1):7]...]
+    for (u, v) in edges
+        push!(I_, p[u], p[v]); push!(J_, p[v], p[u])
+    end
+    return sparse([I_; 1:n], [J_; 1:n], 1.0, n, n)
+end
+blown_up_grid() = kron(laplacian2d(6, 6), sparse(ones(3, 3)))
+# a random graph on m vertices, each vertex blown up into a clique of 1 to 3 copies (the copies are closed twins),
+# relabeled at random
+function blown_up_random(rng, m)
+    G = sprand(rng, m, m, 3 / m)
+    G = G + G'
+    size_ = rand(rng, 1:3, m)
+    origin = reduce(vcat, [fill(i, size_[i]) for i in 1:m])
+    n = length(origin)
+    lab = randperm(rng, n)
+    I_, J_ = Int[], Int[]
+    for u in 1:n, v in 1:n
+        (origin[u] == origin[v] || G[origin[u], origin[v]] != 0) && (push!(I_, lab[u]); push!(J_, lab[v]))
+    end
+    return sparse(I_, J_, 1.0, n, n)
+end
+
+@testset "twin compression" begin
+    rng = Xoshiro(666)
+    alg = SDS._nd_algorithm(Options())
+    patterns = [("pendant K₄, natural labels", pendant_clique(1:7)),
+                ("pendant K₄, scrambled labels", pendant_clique([5, 2, 7, 1, 3, 6, 4])),
+                ("kron(laplacian2d 6×6, K₃)", blown_up_grid()),
+                [("blown-up random graph, m = $m", blown_up_random(rng, m)) for m in (20, 50, 100)]...]
+    @testset "classes and quotient: $label" for (label, A) in patterns
+        P = twin_pattern(A)
+        class, nc = SDS.twin_classes(P)
+        bclass, bnc = brute_twin_classes(P)
+        @test nc == bnc
+        @test class == bclass
+        Q, weights = SDS.twin_quotient(P, class, nc)
+        adj, bweights = brute_twin_quotient(P, class, nc)
+        @test Q.n == nc
+        @test weights == bweights
+        @test sum(weights) == P.n
+        @test all(c -> SDS.neighbors(Q, c) == findall(adj[:, c]), 1:nc)
+    end
+    # the hand-checked case: classes {1}, {2}, {3}, {4, 5, 6, 7}, the quotient the path 1–2–3–4
+    P = twin_pattern(pendant_clique(1:7))
+    class, nc = SDS.twin_classes(P)
+    @test (class, nc) == ([1, 2, 3, 4, 4, 4, 4], 4)
+    Q, weights = SDS.twin_quotient(P, class, nc)
+    @test (Q.colptr, Q.rowval, weights) == ([1, 2, 4, 6, 7], [2, 1, 3, 2, 4, 3], [1, 1, 1, 4])
+    # kron(grid, K₃): the three copies of every grid vertex form one class, and the quotient is the grid itself
+    P = twin_pattern(blown_up_grid())
+    class, nc = SDS.twin_classes(P)
+    @test nc == 36 && class == repeat(1:36; inner = 3)
+    Q, weights = SDS.twin_quotient(P, class, nc)
+    @test Q == twin_pattern(laplacian2d(6, 6)) && all(==(3), weights)
+
+    @testset "no closed twins: the CliqueTrees permutation (star, open twins)" begin
+        n = 12
+        S = sparse([ones(Int, n - 1); 2:n; 1:n], [2:n; ones(Int, n - 1); 1:n], 1.0, n, n)
+        P = twin_pattern(S)
+        class, nc = SDS.twin_classes(P)
+        @test nc == n && class == 1:n
+        @test SDS._nd_perm(P, alg) == SDS._cliquetrees_perm(P, alg)
+        P = twin_pattern(laplacian2d(10, 10))
+        @test SDS.twin_classes(P)[2] == P.n
+        @test SDS._nd_perm(P, alg) == SDS._cliquetrees_perm(P, alg)
+    end
+
+    @testset "expansion: classes consecutive and increasing, fill invariant: $label" for (label, A) in patterns
+        P = twin_pattern(A)
+        class, nc = SDS.twin_classes(P)
+        @test nc < P.n                                    # every pattern here has twins
+        perm = SDS._nd_perm(P, alg)
+        @test isperm(perm) && length(perm) == P.n
+        # every class is one run of `perm`, its members in increasing order
+        runs = [class[perm[1]]]
+        for k in 2:P.n
+            class[perm[k]] == class[perm[k - 1]] ? (@test perm[k] > perm[k - 1]) : push!(runs, class[perm[k]])
+        end
+        @test allunique(runs) && length(runs) == nc
+        # the order inside a class does not change the fill: each class reversed
+        rev = similar(perm)
+        k = 1
+        while k <= P.n
+            e = k
+            while e < P.n && class[perm[e + 1]] == class[perm[k]]
+                e += 1
+            end
+            rev[k:e] = reverse(perm[k:e])
+            k = e + 1
+        end
+        @test rev != perm
+        @test SDS.evaluate_ordering(P, rev).nnz_L == SDS.evaluate_ordering(P, perm).nnz_L
+    end
+
+    # the empty and the one-vertex pattern, directly
+    @test SDS._nd_perm(twin_pattern(spzeros(0, 0)), alg) == Int[]
+    @test SDS._nd_perm(twin_pattern(sparse(1.0I, 1, 1)), alg) == [1]
+end
+
+# #211: the amalgamated partition the ordering evaluation built (`Ordering.partition_hint`) replaces the
+# fundamental supernodes and the amalgamation in `supernode_partition` when the amalgamation limits are those of
+# the options: the same partition, field by field; with other limits the hint is ignored
+@testset "partition hint reuse" begin
+    A = laplacian2d(40, 40)
+    P = SDS.SymmetricPattern(SDS.CSR(A), "SPD"; view = 'F')
+    opts = Options()
+    for alg in (:amd, :nd, :natural)
+        ord = SDS.compute_ordering(P, opts; alg)
+        @test ord.partition_hint !== nothing
+        @test isequal(ord.partition_hint[1], SDS._amalgamation(opts))
+        sp0 = SDS.supernode_partition(P, ord.perm, opts)
+        sp1 = SDS.supernode_partition(P, ord.perm, opts; etree_hint = ord.etree_hint,
+                                      partition_hint = ord.partition_hint)
+        @testset "partition identical ($alg)" begin
+            for f in fieldnames(typeof(sp0))
+                @test getfield(sp0, f) == getfield(sp1, f)
+            end
+        end
+        # the hint is taken when the limits match: a hint holding the fundamental (unamalgamated) supernodes under
+        # the options' limits gives the fundamental partition
+        parent, post, counts = ord.etree_hint
+        fund = SDS.fundamental_supernodes(parent, post, counts)
+        @test SDS.nsupernodes(fund) > SDS.nsupernodes(ord.partition_hint[2])
+        spf = SDS.supernode_partition(P, ord.perm, opts; etree_hint = ord.etree_hint,
+                                      partition_hint = (SDS._amalgamation(opts), fund))
+        @test length(spf.super_ptr) - 1 == SDS.nsupernodes(fund) != length(sp0.super_ptr) - 1
+        # and ignored when they differ: other limits, or no amalgamation at all
+        for o in (Options(amalgamation = (max_width = 16, zero_fraction = 0.1, min_width = 4)), Options(use_superpanels = 0))
+            spo = SDS.supernode_partition(P, ord.perm, o; etree_hint = ord.etree_hint,
+                                          partition_hint = (SDS._amalgamation(opts), fund))
+            ref = SDS.supernode_partition(P, ord.perm, o)
+            @test all(f -> getfield(spo, f) == getfield(ref, f), fieldnames(typeof(ref)))
+        end
+        # without `etree_hint` the partition hint is not used either
+        spn = SDS.supernode_partition(P, ord.perm, opts; partition_hint = (SDS._amalgamation(opts), fund))
+        @test all(f -> getfield(spn, f) == getfield(sp0, f), fieldnames(typeof(sp0)))
+    end
+end

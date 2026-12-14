@@ -165,7 +165,7 @@ _amalgamation(opts::Options) = opts.use_superpanels != 0 ? opts.amalgamation : n
 """
     evaluate_ordering(P::SymmetricPattern, perm; T = Float64, level_flops = ORDERING_LEVEL_FLOPS,
                       amalgamation = DEFAULT_AMALGAMATION)
-        -> (; nnz_L, flops, nlevels, sdepth, nsupernodes, cost, parent, post, counts)
+        -> (; nnz_L, flops, nlevels, sdepth, nsupernodes, cost, parent, post, counts, partition)
 
 Elimination tree, column counts, column-etree height (`nlevels`) and
 supernodal schedule depth and supernode count (`sdepth`, `nsupernodes`,
@@ -174,8 +174,11 @@ into the cost of [`ordering_cost`](@ref). `flops` counts real operations (`4×`
 for complex `T`); `cost` uses the real-arithmetic count whatever `T`, so the
 element type does not change the choice. The returned `parent`, `post` and
 `counts` are the elimination tree, its postorder and the column counts the
-evaluation computed, so the caller can reuse them ([`compute_ordering`](@ref)
-carries the chosen candidate's triple for [`supernode_partition`](@ref)).
+evaluation computed, and `partition` the `(amalgamation, ColumnPartition)`
+pair of the amalgamated supernodes it built from them, so the caller can reuse
+them ([`compute_ordering`](@ref) carries the chosen candidate's triple as
+`Ordering.etree_hint` and the pair as `Ordering.partition_hint` for
+[`supernode_partition`](@ref)).
 """
 function evaluate_ordering(P::SymmetricPattern, perm::AbstractVector{<:Integer}; T::Type = Float64,
                            level_flops::Real = ORDERING_LEVEL_FLOPS, amalgamation = DEFAULT_AMALGAMATION)
