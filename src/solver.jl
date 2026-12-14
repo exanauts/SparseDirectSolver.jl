@@ -621,7 +621,8 @@ function _symbolic!(solver::DirectSolver{T, INT}) where {T, INT}
         (P = SymmetricPattern(solver.host_rowptr, solver.analysis_colval, A.nrows, solver.structure;
                               view = _stored_view(solver), index = A.index, device = _device_backend(solver)))
     if solver.schur === nothing
-        sp = supernode_partition(factor_pattern(P, ord), ord.perm, opts; etree_hint = ord.etree_hint)
+        sp = supernode_partition(factor_pattern(P, ord), ord.perm, opts; etree_hint = ord.etree_hint,
+                                 partition_hint = ord.partition_hint)
         schur = 0
     else
         sp = schur_supernode_partition(factor_pattern(P, ord), ord.perm, length(solver.schur.indices), opts)

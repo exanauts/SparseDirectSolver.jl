@@ -357,9 +357,14 @@ caller already computed it on the same pattern — [`compute_ordering`](@ref)
 carries the chosen candidate's triple on the [`Ordering`](@ref) — so the
 elimination tree, postorder and column counts are not recomputed. The triple
 must match `(P, perm)`; the length is checked, the content is trusted.
+`partition_hint` is the `(amalgamation limits, ColumnPartition)` pair
+[`evaluate_ordering`](@ref) built from that triple; it replaces the
+fundamental supernodes and the amalgamation when `etree_hint` is given and its
+limits equal those of `opts`.
 """
 function supernode_partition(P::SymmetricPattern, perm::AbstractVector{<:Integer}, opts::Options = Options();
-                             etree_hint::Union{Nothing, Tuple{Vector{Int}, Vector{Int}, Vector{Int}}} = nothing)
+                             etree_hint::Union{Nothing, Tuple{Vector{Int}, Vector{Int}, Vector{Int}}} = nothing,
+                             partition_hint::Union{Nothing, Tuple{Any, Any}} = nothing)
     if etree_hint === nothing
         parent = etree(P, perm)
         post = postorder(parent)
@@ -370,9 +375,14 @@ function supernode_partition(P::SymmetricPattern, perm::AbstractVector{<:Integer
             throw(InvalidValueError("etree_hint arrays have lengths " *
                                     "$(length(parent))/$(length(post))/$(length(counts)), expected n = $(P.n)"))
     end
-    cp = fundamental_supernodes(parent, post, counts)
     amalgamated = opts.use_superpanels != 0
-    amalgamated && (cp = amalgamate(cp, parent, counts, opts.amalgamation))
+    limits = amalgamated ? opts.amalgamation : nothing
+    if etree_hint !== nothing && partition_hint !== nothing && isequal(partition_hint[1], limits)
+        cp = partition_hint[2]::ColumnPartition
+    else
+        cp = fundamental_supernodes(parent, post, counts)
+        amalgamated && (cp = amalgamate(cp, parent, counts, opts.amalgamation))
+    end
     return SupernodePartition(P, perm, parent, counts, cp; amalgamated)
 end
 
