@@ -14,7 +14,8 @@ details.
   [`DirectSolver`](@ref) and [`execute!`](@ref), the solve sub-phases, iterative
   and FGMRES refinement, uniform batches, Schur complement mode, matching and
   scaling, and a `LinearAlgebra` layer (`cholesky`, `ldlt`, `lu`, `ldiv!`, `\`).
-* **Types**: element types `Float32`, `Float64`, `ComplexF32`, `ComplexF64`;
+* **Types**: element types `Float32`, `Float64`, `ComplexF32`, `ComplexF64`, and
+  other real `isbits` `AbstractFloat` types (e.g. `DoubleFloats.GPUDouble32`);
   index types `Int32`, `Int64`.
 * **Backends**: CUDA, AMDGPU, oneAPI, Metal (`Float32` only) and the
   KernelAbstractions CPU backend ([Backends](@ref)).

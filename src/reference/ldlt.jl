@@ -22,6 +22,10 @@
 bound of 1×1/2×2 pivoting.
 """
 const BUNCH_KAUFMAN_ALPHA = (1 + sqrt(17)) / 8
+# the constant in the real element type `R`; outside the BLAS reals it is computed in `R` from integers, so a
+# kernel on a device without `Float64` never converts a `Float64` value
+@inline _bk_alpha(::Type{R}) where {R <: Union{Float32, Float64}} = R(BUNCH_KAUFMAN_ALPHA)
+@inline _bk_alpha(::Type{R}) where {R} = (one(R) + sqrt(R(17))) / R(8)
 
 # indices of the per-front statistics (column `s` of `numeric.stats`)
 const STAT_NPOS = 1
@@ -57,13 +61,13 @@ function _ldlt_params(S::Symbolic, ::Type{T}, opts::Options, nz::AbstractVector)
     ps = opts.pivot_sign
     ps === nothing || length(ps) == S.n ||
         throw(InvalidValueError("pivot_sign has $(length(ps)) entries, the matrix has $(S.n) rows"))
-    eps = R(resolved_pivot_epsilon(opts, R))
+    eps = _from_float64(R, resolved_pivot_epsilon(opts, R))
     if opts.pivot_epsilon_alg == PIVOT_EPSILON_SCALED
         amax = maximum(abs, nz; init = zero(R))
         amax > 0 && (eps *= R(amax))
     end
     herm = !(T <: Complex) || S.structure == STRUCTURE_HERMITIAN
-    return _LDLTParams{R}(_ldlt_pivot_type(opts.pivot_type), R(opts.pivot_threshold), eps, herm)
+    return _LDLTParams{R}(_ldlt_pivot_type(opts.pivot_type), _from_float64(R, opts.pivot_threshold), eps, herm)
 end
 
 """
@@ -324,7 +328,7 @@ function _choose_pivot(F::AbstractMatrix{T}, k::Int, w::Int, prm::_LDLTParams) w
         return (abs(F[big, big]) >= prm.eps ? big : k, 0)
     end
     # Bunch–Kaufman inside the block (α in the working precision, as the device kernels: no Float64 on Metal)
-    α = real(T)(BUNCH_KAUFMAN_ALPHA)
+    α = _bk_alpha(real(T))
     λ, r = zero(real(T)), 0
     for i in (k + 1):w
         a = abs(F[i, k])

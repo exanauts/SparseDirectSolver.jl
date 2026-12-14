@@ -87,7 +87,7 @@ function _ldlt_device_params(S::Symbolic, ::Type{T}, opts::Options, ::Val{H} = V
     R = real(T)
     p = _ldlt_pivot_type(opts.pivot_type)
     ptype = p == PIVOT_NONE ? _LT_PIVOT_NONE : p == PIVOT_DIAGONAL ? _LT_PIVOT_DIAGONAL : _LT_PIVOT_BK
-    return _LDLTDevice{R, H}(ptype, R(opts.pivot_threshold), R(resolved_pivot_epsilon(opts, R)),
+    return _LDLTDevice{R, H}(ptype, _from_float64(R, opts.pivot_threshold), _from_float64(R, resolved_pivot_epsilon(opts, R)),
                              opts.pivot_epsilon_alg == PIVOT_EPSILON_SCALED)
 end
 
@@ -485,7 +485,7 @@ end
         F = _lt_front(fa, ctl, pk)
         ε = _lt_eps(p, aux)
         akk = _fabs(F, k, k)
-        if p.ptype == _LT_PIVOT_BK && !(r == 0 || akk >= R(BUNCH_KAUFMAN_ALPHA) * λ)
+        if p.ptype == _LT_PIVOT_BK && !(r == 0 || akk >= _bk_alpha(R) * λ)
             ctl[_LT_PHASE] = IT(2)
         elseif akk >= ε && akk >= p.u * cm
             _lt_select!(fa, ctl, pv, d, pivot_kind, piv, psign, perm, aux, p, k, 0, pk, h)
@@ -512,7 +512,7 @@ end
         F = _lt_front(fa, ctl, pk)
         ε = _lt_eps(p, aux)
         u = p.u
-        α = R(BUNCH_KAUFMAN_ALPHA)
+        α = _bk_alpha(R)
         akk = _fabs(F, k, k)
         c, r2 = k, 0
         if akk * σ >= α * λ^2

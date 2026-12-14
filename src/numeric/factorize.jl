@@ -171,7 +171,7 @@ function _factor_front_c!(N::Numeric{T}, S::Symbolic, s::Int, p::NamedTuple, eps
                 for j in j0:j1
                     k = Int(plan.members_host[j])
                     _chol_diag_clamp_kernel!(backend, 64)(N.factor, panel_offset(L.panel_ptr, s, k, nb),
-                                                          sc.rows[s], sc.width[s], real(T)(epsc);
+                                                          sc.rows[s], sc.width[s], _from_float64(real(T), epsc);
                                                           ndrange = sc.width[s])
                 end
             end
@@ -192,11 +192,11 @@ function _factor_panels_c_batched!(N::Numeric{T}, S::Symbolic, s::Int, j0::Int, 
     m = f - w
     k0 = Int(N.plan.members_host[j0])
     off = panel_offset(L.panel_ptr, s, k0, nb) - 1
-    P3 = reshape(view(N.factor, (off + 1):(off + f * w * count)), f, w, count)
+    P3 = _reshape_view(N.factor, (off + 1):(off + f * w * count), f, w, count)
     F11 = view(P3, 1:w, 1:w, :)
     ioff = (s - 1) * nb + k0 - 1                              # info of front s, member k0 (interleaved)
     ptrs = N.plan.vendor_ptrs[s]                              # (F11, F21) member pointers, or nothing
-    dmin = sqrt(real(T)(epsc))                                # epsilon floor (#127); 0 keeps today's check
+    dmin = sqrt(_from_float64(real(T), epsc))                                # epsilon floor (#127); 0 keeps today's check
     if p.bpotrf === :vendor && ptrs !== nothing
         vendor_potrf_batched_ptrs!('L', w, view(ptrs[1], k0:(k0 + count - 1)), f,
                                    view(N.info, (ioff + 1):(ioff + count)), count)
@@ -215,7 +215,7 @@ function _factor_panels_c_batched!(N::Numeric{T}, S::Symbolic, s::Int, j0::Int, 
     end
     c0 = L.cb_ptr[s]
     c0 > 0 || return nothing                                  # no parent: nothing to update
-    C = reshape(view(N.work, 1:(m * m * count)), m, m, count)
+    C = _reshape_view(N.work, 1:(m * m * count), m, m, count)
     gemm_strided_batched!(C, F21, F21, -one(T), zero(T); transB = 'C', impl = p.bgemm)
     pack_add!(N.stack, c0, N.work, m, N.members, j0 - 1, count, nb)
     return nothing
@@ -241,19 +241,19 @@ function _factor_panel_c!(factor::AbstractVector{T}, stack::AbstractVector{T}, w
                           info::AbstractVector{Int32}, s::Int, p0::Int, f::Int, w::Int, c0::Int,
                           p::NamedTuple, epsc::Real = 0.0, vendor_plan = nothing) where {T}
     m = f - w
-    P = reshape(view(factor, p0:(p0 + f * w - 1)), f, w)
+    P = _reshape_view(factor, p0:(p0 + f * w - 1), f, w)
     F11 = view(P, 1:w, 1:w)
     if epsc > 0
         # same-queue ordering covers every potrf impl (the CPU backend already ran
         # LAPACK straight after the assembly kernels before this PR): no host sync
-        _chol_diag_clamp_kernel!(KernelAbstractions.get_backend(factor), 64)(factor, p0, f, w, real(T)(epsc);
+        _chol_diag_clamp_kernel!(KernelAbstractions.get_backend(factor), 64)(factor, p0, f, w, _from_float64(real(T), epsc);
                                                                              ndrange = w)
     end
     # the clamp handles input-diagonal tininess; a pivot that becomes tiny DURING the
     # elimination is caught after the fact by the sqrt(epsilon) factor-diagonal floor
     # inside _potrf_info_impl!, reported through info (the potrf route DETECTS where the
     # kernel routes perturb -- either way MadNLP gets its regularization signal, #127)
-    dmin = sqrt(real(T)(epsc))
+    dmin = sqrt(_from_float64(real(T), epsc))
     # the offset-aware vendor potrf validates the pivots and folds its own status into `info[s]`
     mps = vendor_plan !== nothing && p.mps &&
           _offset_potrf_info!(KernelAbstractions.get_backend(factor), vendor_plan, info, s, F11, dmin)
@@ -262,14 +262,14 @@ function _factor_panel_c!(factor::AbstractVector{T}, stack::AbstractVector{T}, w
     F21 = view(P, (w + 1):f, 1:w)
     _trsm_impl!(p.trsm, 'R', 'L', 'C', 'N', one(T), F11, F21)
     c0 > 0 || return nothing                                  # no parent: nothing to update
-    C = reshape(view(work, 1:(m * m)), m, m)
+    C = _reshape_view(work, 1:(m * m), m, m)
     _herk_impl!(p.herk, 'L', C, F21, -one(real(T)), zero(real(T)))
     pack_add!(stack, c0, work, m)
     return nothing
 end
 
-_check_ldlt_eltype(::Type{T}) where {T} = T <: LinearAlgebra.BlasFloat ||
-    throw(NotSupportedError("LDLᵀ/LDLᴴ supports BLAS element types only, got $T"))
+_check_ldlt_eltype(::Type{T}) where {T} = T <: LinearAlgebra.BlasFloat || (T <: AbstractFloat && isbitstype(T)) ||
+    throw(NotSupportedError("LDLᵀ/LDLᴴ supports the BLAS element types and real isbits AbstractFloat types, got $T"))
 
 """
     factorize!(numeric, symbolic, nzval; impl = :auto, opts = Options()) -> info::Int

@@ -268,7 +268,7 @@ function _vendor_batch_pointers!(ptrs::Vector{Any}, factor::AbstractVector{T}, S
         takes_c_path(sc, s) || continue
         f, w = sc.rows[s], sc.width[s]
         off = panel_offset(L.panel_ptr, s, 1, nb) - 1
-        P = reshape(view(factor, (off + 1):(off + f * w * nb)), f, w, nb)
+        P = _reshape_view(factor, (off + 1):(off + f * w * nb), f, w, nb)
         try
             ptrs[s] = (vendor_batch_pointers(view(P, 1:w, 1:w, :)), vendor_batch_pointers(view(P, (w + 1):f, 1:w, :)))
         catch err

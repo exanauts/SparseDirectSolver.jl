@@ -240,7 +240,7 @@ function factorize_fronts_b!(N::Numeric{T}, S::Symbolic, nzval::AbstractVector, 
     _with_width_class(Int(W)) do w
         _launch_front_cholesky!(N.factor, N.stack, N.info, nzval, S.amap, S.amap_ptr, S.amap_src, S.group_nodes,
                                 batch_map(N; first), count, S.front_ptr, S.front_nrows, S.front_ncols, S.cb_ptr, S.child_ptr,
-                                S.child_list, S.relind_ptr, S.relind, maxchild, real(T)(epsc), Val(true), w,
+                                S.child_list, S.relind_ptr, S.relind, maxchild, _from_float64(real(T), epsc), Val(true), w,
                                 Val(FRONT_WORKGROUP))
     end
     return N
@@ -268,7 +268,7 @@ function front_cholesky!(factor::AbstractVector, stack::AbstractVector, info::Ab
         _launch_front_cholesky!(factor, stack, info, factor, nodes, nodes, nodes, nodes, single_batch(; first), count,
                                 front_ptr,
                                 front_nrows, front_ncols, cb_ptr, nodes, nodes, nodes, nodes, 0,
-                                real(eltype(factor))(epsc), Val(false), w, workgroup)
+                                _from_float64(real(eltype(factor)), epsc), Val(false), w, workgroup)
     end
     return info
 end

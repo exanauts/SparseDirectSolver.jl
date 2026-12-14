@@ -151,7 +151,7 @@ the first `j` whose diagonal entry `L[j, j]` is not a finite positive real
 function ka_chol_check_info!(info::AbstractVector{Int32}, idx::Integer, L::AbstractMatrix, dmin::Real = 0.0)
     1 <= idx <= length(info) || throw(DimensionMismatch("info index $idx outside 1:$(length(info))"))
     kernel! = _ka_chol_check_kernel!(KernelAbstractions.get_backend(L), 1)
-    kernel!(info, L, size(L, 1), Int(idx), real(eltype(L))(dmin); ndrange = 1)
+    kernel!(info, L, size(L, 1), Int(idx), _from_float64(real(eltype(L)), dmin); ndrange = 1)
     return info
 end
 
@@ -168,6 +168,6 @@ function ka_chol_check_info!(info::AbstractVector{Int32}, offset::Integer, L::Ab
         throw(DimensionMismatch("info has length $(length(info)) < offset $offset + batch count $nb"))
     nb == 0 && return info
     kernel! = _ka_chol_check_kernel!(KernelAbstractions.get_backend(L), 1)
-    kernel!(info, L, size(L, 1), Int(offset) + 1, real(eltype(L))(dmin); ndrange = nb)
+    kernel!(info, L, size(L, 1), Int(offset) + 1, _from_float64(real(eltype(L)), dmin); ndrange = nb)
     return info
 end

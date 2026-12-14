@@ -19,8 +19,9 @@ function _check_reference_cholesky(S::Symbolic, ::Type{T}) where {T}
         throw(InvalidValueError("Cholesky needs structure \"SPD\" or \"HPD\", got \"$(convert(String, S.structure))\""))
     T <: Complex && S.structure != STRUCTURE_HPD &&
         throw(InvalidValueError("complex Cholesky needs structure \"HPD\" (LLᴴ of a Hermitian matrix)"))
-    T <: LinearAlgebra.BlasFloat ||
-        throw(NotSupportedError("the reference Cholesky supports BLAS element types only, got $T"))
+    (T <: LinearAlgebra.BlasFloat || (T <: AbstractFloat && isbitstype(T))) ||
+        throw(NotSupportedError("the reference Cholesky supports the BLAS element types and real isbits AbstractFloat types, " *
+                                "got $T"))
     return nothing
 end
 
@@ -172,7 +173,7 @@ end
 function _ref_panel(sp::SupernodePartition, L::Layout, N::Numeric, s::Integer)
     f = sp.rowptr[s + 1] - sp.rowptr[s]
     w = snwidth(sp, s)
-    P = reshape(view(N.factor, L.panel_ptr[s]:(L.panel_ptr[s + 1] - 1)), f, w)
+    P = _reshape_view(N.factor, L.panel_ptr[s]:(L.panel_ptr[s + 1] - 1), f, w)
     below = view(snrows(sp, s), (w + 1):f)
     return f, w, sncols(sp, s), below, view(P, 1:w, 1:w), view(P, (w + 1):f, 1:w)
 end

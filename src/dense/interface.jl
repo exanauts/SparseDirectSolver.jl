@@ -433,11 +433,11 @@ function strided_batch(buf::AbstractVector, offset::Integer, m::Integer, n::Inte
     stride >= m * n || throw(InvalidValueError("strided_batch: stride $stride < m n = $(m * n)"))
     if stride == m * n || m == 0 || n == 0
         offset + m * n * count <= length(buf) || throw(InvalidValueError("strided_batch: range exceeds the buffer"))
-        return reshape(view(buf, (offset + 1):(offset + m * n * count)), m, n, count)
+        return _reshape_view(buf, (offset + 1):(offset + m * n * count), m, n, count)
     end
     stride % m == 0 || throw(InvalidValueError("strided_batch: stride $stride is not a multiple of m = $m"))
     offset + stride * count <= length(buf) || throw(InvalidValueError("strided_batch: range exceeds the buffer"))
     # each member padded to `stride`: a strided view of a reshaped contiguous range
-    padded = reshape(view(buf, (offset + 1):(offset + stride * count)), m, stride ÷ m, count)
+    padded = _reshape_view(buf, (offset + 1):(offset + stride * count), m, stride ÷ m, count)
     return view(padded, :, 1:n, :)
 end

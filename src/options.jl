@@ -51,14 +51,31 @@ and `"pivot_stats"` (output), and the configuration parameters `"ir_mode"`,
 const EXTRA_PARAMETERS = ("pivot_sign", "pivot_stats", "ir_mode", "factor_precision",
                           "amalgamation", "schedule", "pivot_pairs", "pivot_pair_tolerance")
 
+# Options are stored as `Float64` on the host. `_from_float64(R, x)` converts such a value to the real
+# element type `R` of a solver. Double-word types built from `Float32` limbs for devices without `Float64`
+# (e.g. `DoubleFloats.GPUDouble32`) have no constructor from `Float64`, so a type outside the BLAS reals is
+# built from the two `Float32` words of `x`: the result is exact to about 48 bits, and a magnitude beyond
+# `floatmax(Float32)` becomes infinite. A package may add a method for its own type.
+@inline _from_float64(::Type{R}, x::Real) where {R <: Union{Float32, Float64}} = R(x)
+@inline function _from_float64(::Type{R}, x::Real) where {R <: AbstractFloat}
+    x isa R && return x
+    y = Float64(x)
+    hi = Float32(y)
+    isfinite(hi) || return R(hi)
+    return R(hi) + R(Float32(y - Float64(hi)))
+end
+
 """
     default_pivot_epsilon(T) -> Float64
 
 Default `pivot_epsilon` for element type `T`, as in cuDSS: `1e-5` for
-`Float32`/`ComplexF32`, `1e-13` for `Float64`/`ComplexF64`.
+`Float32`/`ComplexF32`, `1e-13` for `Float64`/`ComplexF64`. For any other real
+`AbstractFloat` it is `eps(T)^(13/16)` (about `6e-12` for a double-word type of
+two `Float32`).
 """
 default_pivot_epsilon(::Type{Float32}) = 1.0e-5
 default_pivot_epsilon(::Type{Float64}) = 1.0e-13
+default_pivot_epsilon(::Type{T}) where {T <: AbstractFloat} = Float64(eps(T))^(13 / 16)
 default_pivot_epsilon(::Type{Complex{R}}) where {R <: Union{Float32, Float64}} = default_pivot_epsilon(R)
 
 """

@@ -28,7 +28,9 @@ pipeline of [`FusedSolver`](@ref SparseDirectSolver.FusedSolver) is the
 exception: its dependency counters are Atomix atomics on which workgroups spin,
 which needs resident workgroups, so it refuses the CPU backend.
 
-Element types are `Float32`, `Float64`, `ComplexF32` and `ComplexF64`; index
+Element types are `Float32`, `Float64`, `ComplexF32` and `ComplexF64`, and other
+real `isbits` `AbstractFloat` types such as the double-word
+`DoubleFloats.GPUDouble32` (tested on the CPU backend and CUDA); index
 types are `Int32` and `Int64`. Metal currently supports `Float32` factors;
 Apple GPUs do not expose Float64 arithmetic.
 

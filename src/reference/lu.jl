@@ -41,12 +41,12 @@ function _lu_params(S::Symbolic, ::Type{T}, opts::Options, nz::AbstractVector) w
     S.structure == STRUCTURE_GENERAL ||
         throw(InvalidValueError("LU needs structure \"G\", got \"$(convert(String, S.structure))\""))
     R = real(T)
-    eps = R(resolved_pivot_epsilon(opts, R))
+    eps = _from_float64(R, resolved_pivot_epsilon(opts, R))
     if opts.pivot_epsilon_alg == PIVOT_EPSILON_SCALED
         amax = maximum(abs, nz; init = zero(R))
         amax > 0 && (eps *= R(amax))
     end
-    return _LUParams{R}(lu_pivoting(opts.pivot_type), R(opts.pivot_threshold), eps)
+    return _LUParams{R}(lu_pivoting(opts.pivot_type), _from_float64(R, opts.pivot_threshold), eps)
 end
 
 """
