@@ -92,8 +92,8 @@ jobs:
           julia --project=bench/carp-ns -e 'using Pkg; Pkg.instantiate(); Pkg.status()'
           rc=0
           for round in 1 2; do
-            TAG=master_r$round julia --project=bench/carp bench/carp/run.jl 2>&1 | tee -a bench/carp/results.log; rc=$(( rc || PIPESTATUS[0] ))
-            TAG=nosync_r$round julia --project=bench/carp-ns bench/carp-ns/run.jl 2>&1 | tee -a bench/carp/results.log; rc=$(( rc || PIPESTATUS[0] ))
+            REPS=4 TAG=master_r$round julia --project=bench/carp bench/carp/run.jl 2>&1 | tee -a bench/carp/results.log; rc=$(( rc || PIPESTATUS[0] ))
+            REPS=4 TAG=nosync_r$round julia --project=bench/carp-ns bench/carp-ns/run.jl 2>&1 | tee -a bench/carp/results.log; rc=$(( rc || PIPESTATUS[0] ))
           done
           cat bench/carp-ns/results.csv >> bench/carp/results.csv || true
           exit $rc
