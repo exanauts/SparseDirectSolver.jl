@@ -552,7 +552,7 @@ end
         if li == 1
             tgt = nchild[v]
             pause = Int32(4)
-            while (Atomix.@atomic arrived[v] += Int32(0)) < tgt
+            while (Atomix.@atomic :monotonic arrived[v]) < tgt
                 z = Int32(0)
                 for _ in 1:pause
                     z += Int32(1)
@@ -630,7 +630,7 @@ end
             pv = Int(snparent[root])
             if pv > 0
                 pause = Int32(4)
-                while (Atomix.@atomic done[pv] += Int32(0)) == Int32(0)
+                while (Atomix.@atomic :monotonic done[pv]) == Int32(0)
                     z = Int32(0)
                     for _ in 1:pause
                         z += Int32(1)
@@ -681,7 +681,7 @@ end
             pv = Int(snparent[v])
             if pv > 0
                 pause = Int32(4)
-                while (Atomix.@atomic done[pv] += Int32(0)) == Int32(0)
+                while (Atomix.@atomic :monotonic done[pv]) == Int32(0)
                     z = Int32(0)
                     for _ in 1:pause
                         z += Int32(1)
@@ -1530,7 +1530,7 @@ end
 # spin with backoff on an Int32 cell until it equals `target`; thread 1 only
 @inline function _spin_until_eq!(arr, idx, target, scratch, scap)
     pause = min(Int32(4), scap)
-    while (Atomix.@atomic arr[idx] += Int32(0)) != target
+    while (Atomix.@atomic :monotonic arr[idx]) != target
         z = Int32(0)                    # integer backoff: no Float64 in kernels (Metal)
         for _ in 1:pause
             z += Int32(1)
