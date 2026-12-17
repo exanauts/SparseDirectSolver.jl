@@ -14,7 +14,7 @@ opts = (preset = MadNLPCore.CondensedPreset, linear_solver = MadCore.SDSSolver, 
 local s
 for k in 1:2
     m = acopf(data, Float64; backend = BACKEND)
-    global s = MadNLPCore.MadNLPSolver(m; opts...)
+    global s = MadNLPCore.MadNLPSolver(MadNLPCore.ModelBarrier(m); opts...)
     t = @elapsed (r = Base.invokelatest(MadNLPCore.solve!, s))
     rec("run$(k)_total_s", round(t; digits = 3)); rec("run$(k)_status", r.status)
 end
