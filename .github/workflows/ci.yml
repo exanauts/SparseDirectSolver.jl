@@ -6,6 +6,13 @@ name: Run tests
 # for the solve's coherent reads of Y). Each version runs in its own process.
 on:
   workflow_dispatch:
+    inputs:
+      job:
+        description: 'variants (v0/v1/v2 of fused.jl) or solve (v1 solve_workgroup sweep + solve breakdown)'
+        required: true
+        default: 'variants'
+        type: choice
+        options: ['variants', 'solve']
 
 jobs:
   intel-bench:
@@ -26,6 +33,7 @@ jobs:
       - name: Instantiate
         run: julia --project=bench/carp -e 'using Pkg; Pkg.instantiate(); Pkg.status()'
       - name: v0, v1, v2
+        if: inputs.job == 'variants'
         shell: bash
         run: |
           cp src/fused.jl bench/carp/fused_v1_spin.jl
@@ -36,6 +44,10 @@ jobs:
             TAG=$v julia --project=bench/carp bench/carp/run.jl 2>&1 | tee -a bench/carp/results.log; rc=$(( rc || PIPESTATUS[0] ))
           done
           exit $rc
+      - name: v1 solve_workgroup sweep and solve breakdown
+        if: inputs.job == 'solve'
+        shell: bash
+        run: julia --project=bench/carp bench/carp/solve.jl 2>&1 | tee bench/carp/results.log; exit ${PIPESTATUS[0]}
       - uses: actions/upload-artifact@v4
         if: always()
         with:
@@ -43,3 +55,4 @@ jobs:
           path: |
             bench/carp/results.log
             bench/carp/results.csv
+            bench/carp/solve.csv
