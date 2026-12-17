@@ -321,7 +321,9 @@ otherwise.
 """
 function factorize!(K::KKTSolver)
     K.factorized || return Base.inferencebarrier(_first_factorization!)(K)   # as in the constructor
-    refactorize!(K.inner, K.x, K.b; asynchronous = false)
+    # the fused pipeline reads its info from the device after the factorization (a host
+    # synchronization), so the refactorization itself need not wait
+    refactorize!(K.inner, K.x, K.b; asynchronous = K.inner isa Fused.FusedSolver)
     K.info = Int(getparam(K.inner, "info"))
     return K
 end
@@ -364,16 +366,16 @@ entry and `x` on return. The vectors are on the backend of `K`. The call
 returns when the solution is complete. Before the first factorization
 (`deferred_analysis = true`) it raises [`FactorizationError`](@ref).
 """
-function solve!(K::KKTSolver, x::AbstractVector, b::AbstractVector)
+function solve!(K::KKTSolver, x::AbstractVector, b::AbstractVector; synchronous::Bool = true)
     _check_factorized(K, "solve!")
     copyto!(K.b, b)
     solve!(K.inner, K.x, K.b)
     copyto!(x, K.x)
-    KernelAbstractions.synchronize(KernelAbstractions.get_backend(K.x))
+    synchronous && KernelAbstractions.synchronize(KernelAbstractions.get_backend(K.x))
     return x
 end
 
-solve!(K::KKTSolver, xb::AbstractVector) = solve!(K, xb, xb)
+solve!(K::KKTSolver, xb::AbstractVector; synchronous::Bool = true) = solve!(K, xb, xb; synchronous)
 
 """
     inertia(K::KKTSolver) -> (npos, nzero, nneg)
