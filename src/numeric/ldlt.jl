@@ -397,7 +397,9 @@ end
             x = _fget(F, c, c)
             dk = H ? T(real(x)) : x
             kind = PIVOT_KIND_1X1
-            if !(abs(dk) >= ε) || iszero(dk)          # tiny (or NaN, or exactly zero): perturb
+            # tiny or exactly zero: perturb. A NaN pivot is kept (as CHOLMOD's dbound) and counted as negative by the
+            # inertia below
+            if abs(dk) < ε || iszero(dk)
                 iszero(dk) && (ctl[_LT_STAT + STAT_NZERO] += one(IT))
                 dk = _perturbation_sign(dk, Int(psign[perm[piv[c0 + c - 1]]]), H) * ε
                 kind = PIVOT_KIND_PERTURBED
@@ -408,10 +410,10 @@ end
             d[g] = dk
             d[n + g] = zero(T)
             pivot_kind[g] = kind
-            if H
+            if H   # CHOLMOD's count (MadCore's inertia of its D): positive if > 0, zero if 0, else (NaN too) negative
                 if real(dk) > 0
                     ctl[_LT_STAT + STAT_NPOS] += one(IT)
-                elseif real(dk) < 0
+                elseif !iszero(real(dk))
                     ctl[_LT_STAT + STAT_NNEG] += one(IT)
                 end
             end

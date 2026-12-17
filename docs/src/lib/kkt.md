@@ -52,11 +52,11 @@ the analysis, with every other keyword kept, and `pipeline` then reports
 `matching` (the `"matching_alg"` of the analysis: `"algo5"` and `"algo6"` scale
 the matrix and give the 2×2 pivot pairs of the ordering) and pivot replacement
 (`pivot_epsilon`, `pivot_sign`: a pivot below `pivot_epsilon` becomes
-`±pivot_epsilon`, with the requested sign). On the fused pipeline a NaN or
-infinite pivot fails the factorization (`info ≠ 0`), where the stock
-kernel replaces a NaN pivot and accepts an infinite one (with
-`pivoting = :diagonal` the fused subtrees and narrow fronts follow the stock
-rule). Matching and the
+`±pivot_epsilon`, with the requested sign). On both pipelines a NaN or
+infinite pivot is kept, as CHOLMOD's, and the inertia counts a pivot as
+positive if it is `> 0`, zero if it is `0`, and negative otherwise, NaN
+included; a NaN propagates through the rest of its front and its ancestors,
+so it shows as an inertia defect, not as `info ≠ 0`. Matching and the
 pivot pairs are decided from the values of the analysis: when the solver is
 built before the matrix holds its first values, as an interior-point method
 builds it, pass `deferred_analysis = true`. `ir_n_steps = k` follows every
