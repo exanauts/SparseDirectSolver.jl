@@ -1537,7 +1537,7 @@ end
 # The relaxed load is the cheap poll (a third of the hand-off latency of the add on Intel GPUs), but
 # it may keep returning a stale cached value; the add reads the value at the device's coherence
 # point, so a spin cannot wait on a stale line for longer than SPIN_RMW polls.
-const SPIN_RMW = Int32(8)
+const SPIN_RMW = Int32(64)
 @inline _poll(arr, idx, npoll) = (npoll % SPIN_RMW == SPIN_RMW - Int32(1)) ?
     (Atomix.@atomic arr[idx] += zero(eltype(arr))) : (Atomix.@atomic :monotonic arr[idx])
 
