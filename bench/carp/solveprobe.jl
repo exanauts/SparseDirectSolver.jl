@@ -18,11 +18,14 @@ for k in 1:2
     t = @elapsed (r = Base.invokelatest(MadNLPCore.solve!, s))
     rec("run$(k)_total_s", round(t; digits = 3)); rec("run$(k)_status", r.status)
 end
-M = s.kkt.linear_solver
-while !(M.inner isa SparseDirectSolver.KKTSolver); M = M.inner; end
-K = M.inner; F = K.inner
-D = F
-while !hasproperty(D, :symbolic); D = D.inner; end
+function unwrap(s)
+    M = s.kkt.linear_solver
+    while !(M.inner isa SparseDirectSolver.KKTSolver); M = M.inner; end
+    D = M.inner.inner
+    while !hasproperty(D, :symbolic); D = D.inner; end
+    return M, M.inner, D
+end
+M, K, D = unwrap(s)
 S = D.symbolic; plan = D.workspace.plan
 rec("plan_entries", length(plan.kind))
 for kd in unique(plan.kind); rec("plan_kind_$(kd)", count(==(kd), plan.kind)); end
