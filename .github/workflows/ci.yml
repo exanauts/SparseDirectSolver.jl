@@ -12,7 +12,7 @@ on:
         required: true
         default: 'variants'
         type: choice
-        options: ['variants', 'solve', 'solveprobe', 'solvecap', 'fence']
+        options: ['variants', 'solve', 'solveprobe', 'solvecap', 'fence', 'fenceab']
 
 jobs:
   intel-bench:
@@ -75,6 +75,10 @@ jobs:
             FENCE=$f TAG=v1 julia --project=bench/carp bench/carp/run.jl 2>&1 | tee -a bench/carp/results.log; rc=$(( rc || PIPESTATUS[0] ))
           done
           exit $rc
+      - name: v1 fence A/B in one process (system vs device scope, interleaved)
+        if: inputs.job == 'fenceab'
+        shell: bash
+        run: julia --project=bench/carp bench/carp/fenceab.jl 2>&1 | tee bench/carp/results.log; exit ${PIPESTATUS[0]}
       - uses: actions/upload-artifact@v4
         if: always()
         with:
@@ -84,3 +88,4 @@ jobs:
             bench/carp/results.csv
             bench/carp/solve.csv
             bench/carp/solveprobe.txt
+            bench/carp/fenceab.csv
