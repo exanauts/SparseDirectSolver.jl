@@ -233,7 +233,9 @@ function _kkt_solver(make; factorization::Symbol = :cholesky, pivoting::Symbol =
     INT = eltype(d.A.rowptr)
     S = auto ? Union{typeof(inner), typeof(d)} : typeof(inner)
     K = KKTSolver{T, INT, S, typeof(x)}(inner, x, b, 0, false, factorization, pivoting, auto, stock_options)
-    deferred_analysis || _first_factorization!(K)
+    # behind an inference barrier: a caller that reaches this constructor with abstract argument types would
+    # otherwise infer the analysis for an abstract KKTSolver (see `capabilities` for why that matters)
+    deferred_analysis || Base.inferencebarrier(_first_factorization!)(K)
     return K
 end
 
@@ -319,7 +321,7 @@ when the factorization is complete. A failed factorization does not throw:
 otherwise.
 """
 function factorize!(K::KKTSolver)
-    K.factorized || return _first_factorization!(K)
+    K.factorized || return Base.inferencebarrier(_first_factorization!)(K)   # as in the constructor
     refactorize!(K.inner, K.x, K.b; asynchronous = false)
     K.info = Int(getparam(K.inner, "info"))
     return K
@@ -351,7 +353,7 @@ pivot, and `0` otherwise. If the analysis throws, the next
 function analyze!(K::KKTSolver)
     K.factorized = false          # as before the first factorization until the analysis completes
     K.info = 0
-    return _first_factorization!(K)
+    return Base.inferencebarrier(_first_factorization!)(K)   # as in the constructor
 end
 
 """
