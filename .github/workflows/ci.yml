@@ -12,7 +12,7 @@ on:
         required: true
         default: 'variants'
         type: choice
-        options: ['variants', 'solve', 'solveprobe']
+        options: ['variants', 'solve', 'solveprobe', 'solvecap']
 
 jobs:
   intel-bench:
@@ -54,6 +54,18 @@ jobs:
         run: |
           cp bench/carp/fused_v1_probe.jl src/fused.jl
           julia --project=bench/carp bench/carp/solveprobe.jl 2>&1 | tee bench/carp/results.log; exit ${PIPESTATUS[0]}
+      - name: v1 with the fused solve's spin backoff cap 128 (v1), 16, 4, 1
+        if: inputs.job == 'solvecap'
+        shell: bash
+        run: |
+          cp src/fused.jl bench/carp/fused_v1_spin.jl
+          rc=0
+          for v in v1_spin v1_scap16 v1_scap4 v1_scap1; do
+            cp bench/carp/fused_$v.jl src/fused.jl
+            md5sum src/fused.jl
+            TAG=$v julia --project=bench/carp bench/carp/run.jl 2>&1 | tee -a bench/carp/results.log; rc=$(( rc || PIPESTATUS[0] ))
+          done
+          exit $rc
       - uses: actions/upload-artifact@v4
         if: always()
         with:
