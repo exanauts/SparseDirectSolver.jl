@@ -12,7 +12,7 @@ on:
         required: true
         default: 'variants'
         type: choice
-        options: ['variants', 'solve']
+        options: ['variants', 'solve', 'solveprobe']
 
 jobs:
   intel-bench:
@@ -48,6 +48,12 @@ jobs:
         if: inputs.job == 'solve'
         shell: bash
         run: julia --project=bench/carp bench/carp/solve.jl 2>&1 | tee bench/carp/results.log; exit ${PIPESTATUS[0]}
+      - name: v1 solve probe (time per part of one solve)
+        if: inputs.job == 'solveprobe'
+        shell: bash
+        run: |
+          cp bench/carp/fused_v1_probe.jl src/fused.jl
+          julia --project=bench/carp bench/carp/solveprobe.jl 2>&1 | tee bench/carp/results.log; exit ${PIPESTATUS[0]}
       - uses: actions/upload-artifact@v4
         if: always()
         with:
@@ -56,3 +62,4 @@ jobs:
             bench/carp/results.log
             bench/carp/results.csv
             bench/carp/solve.csv
+            bench/carp/solveprobe.txt
