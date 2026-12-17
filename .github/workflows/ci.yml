@@ -12,7 +12,7 @@ on:
         required: true
         default: 'variants'
         type: choice
-        options: ['variants', 'solve', 'solveprobe', 'solvecap', 'fence', 'fenceab', 'nosync']
+        options: ['variants', 'solve', 'solveprobe', 'solvecap', 'fence', 'fenceab', 'nosync', 'rmw']
 
 jobs:
   intel-bench:
@@ -96,6 +96,26 @@ jobs:
             REPS=4 TAG=nosync_r$round julia --project=bench/carp-ns bench/carp-ns/run.jl 2>&1 | tee -a bench/carp/results.log; rc=$(( rc || PIPESTATUS[0] ))
           done
           cat bench/carp-ns/results.csv >> bench/carp/results.csv || true
+          exit $rc
+      - name: coherent-poll interval SPIN_RMW 8 (src), 16, 32, 64 with MadNLP carp/nosync, two rounds
+        if: inputs.job == 'rmw'
+        shell: bash
+        run: |
+          git clone -q https://github.com/madsuite-org/MadNLP.jl bench/carp/madnlp-nosync
+          git -C bench/carp/madnlp-nosync checkout -q carp/nosync
+          git -C bench/carp/madnlp-nosync log --oneline -1
+          mkdir -p bench/carp-ns
+          cp bench/carp/acopf.jl bench/carp/MadCoreKA.jl bench/carp/hop.jl bench/carp/run.jl bench/carp/syncbench.jl bench/carp-ns/
+          sed -e 's|path = "madnlp/|path = "../carp/madnlp-nosync/|' bench/carp/Project.toml > bench/carp-ns/Project.toml
+          julia --project=bench/carp-ns -e 'using Pkg; Pkg.instantiate()'
+          cp src/fused.jl bench/carp/fused_rmw8.jl
+          rc=0
+          for round in 1 2; do
+            for n in 8 16 32 64; do
+              cp bench/carp/fused_rmw$n.jl src/fused.jl
+              REPS=3 TAG=rmw${n}_r$round julia --project=bench/carp-ns bench/carp-ns/run.jl 2>&1 | tee -a bench/carp/results.log; rc=$(( rc || PIPESTATUS[0] ))
+            done
+          done
           exit $rc
       - uses: actions/upload-artifact@v4
         if: always()
