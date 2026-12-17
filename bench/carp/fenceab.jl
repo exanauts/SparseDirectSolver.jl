@@ -12,7 +12,7 @@ setfence(f) = f == :device ?
     (@eval SparseDirectSolver.device_fence(::oneAPI.oneDeviceArray) = Threads.atomic_fence())
 data = load("pglib_opf_case78484_epigrids", Float64)
 tun = SDSTuning(; wides = :merged, subtree_budgets = [8192], workgroup = 256, spin_cap = 16, solve_workgroup = 256)
-function one()
+function onerun()
     m = acopf(data, Float64; backend = BACKEND)
     local r
     t = @elapsed (r = madnlp(m; preset = MadNLPCore.CondensedPreset, linear_solver = MadCore.SDSSolver, tol = 1e-8,
@@ -22,9 +22,9 @@ function one()
 end
 for rnd in 1:4, f in (:system, :device)
     setfence(f)
-    Base.invokelatest(one)                       # warm-up: recompiles the kernels for this fence
+    Base.invokelatest(onerun)                       # warm-up: recompiles the kernels for this fence
     for rep in 1:2
-        line = "$f,$rnd,$rep,$(Base.invokelatest(one)),$(round(Int, time()))"
+        line = "$f,$rnd,$rep,$(Base.invokelatest(onerun)),$(round(Int, time()))"
         open(io -> println(io, line), OUT, "a"); println(line); flush(stdout)
     end
 end
