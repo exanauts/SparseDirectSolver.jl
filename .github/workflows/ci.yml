@@ -12,7 +12,7 @@ on:
         required: true
         default: 'variants'
         type: choice
-        options: ['variants', 'solve', 'solveprobe', 'solvecap', 'fence', 'fenceab']
+        options: ['variants', 'solve', 'solveprobe', 'solvecap', 'fence', 'fenceab', 'nosync']
 
 jobs:
   intel-bench:
@@ -79,6 +79,24 @@ jobs:
         if: inputs.job == 'fenceab'
         shell: bash
         run: julia --project=bench/carp bench/carp/fenceab.jl 2>&1 | tee bench/carp/results.log; exit ${PIPESTATUS[0]}
+      - name: MadNLP master vs carp/nosync (v1 fused.jl), alternating processes
+        if: inputs.job == 'nosync'
+        shell: bash
+        run: |
+          git clone -q https://github.com/madsuite-org/MadNLP.jl bench/carp/madnlp-nosync
+          git -C bench/carp/madnlp-nosync checkout -q carp/nosync
+          git -C bench/carp/madnlp-nosync log --oneline -1
+          mkdir -p bench/carp-ns
+          cp bench/carp/acopf.jl bench/carp/MadCoreKA.jl bench/carp/hop.jl bench/carp/run.jl bench/carp-ns/
+          sed -e 's|path = "madnlp/|path = "../carp/madnlp-nosync/|' -e 's|path = "../.."|path = "../.."|' bench/carp/Project.toml > bench/carp-ns/Project.toml
+          julia --project=bench/carp-ns -e 'using Pkg; Pkg.instantiate(); Pkg.status()'
+          rc=0
+          for round in 1 2; do
+            TAG=master_r$round julia --project=bench/carp bench/carp/run.jl 2>&1 | tee -a bench/carp/results.log; rc=$(( rc || PIPESTATUS[0] ))
+            TAG=nosync_r$round julia --project=bench/carp-ns bench/carp-ns/run.jl 2>&1 | tee -a bench/carp/results.log; rc=$(( rc || PIPESTATUS[0] ))
+          done
+          cat bench/carp-ns/results.csv >> bench/carp/results.csv || true
+          exit $rc
       - uses: actions/upload-artifact@v4
         if: always()
         with:
