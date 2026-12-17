@@ -4,6 +4,17 @@ ENV["GPU"] = "intel"
 include(joinpath(@__DIR__, "acopf.jl"))
 include(joinpath(@__DIR__, "hop.jl"))
 using SparseDirectSolver: SDSTuning
+# FENCE: system (SDS fallback Threads.atomic_fence) | device (seq_cst, device scope) | devacqrel (acq_rel, device scope)
+const SI = oneAPI.SPIRVIntrinsics
+const FENCE = get(ENV, "FENCE", "system")
+if FENCE == "device"
+    @eval SparseDirectSolver.device_fence(::oneAPI.oneDeviceArray) =
+        $(SI).atomic_work_item_fence($(SI).GLOBAL_MEM_FENCE, $(SI).memory_order_seq_cst, $(SI).memory_scope_device)
+elseif FENCE == "devacqrel"
+    @eval SparseDirectSolver.device_fence(::oneAPI.oneDeviceArray) =
+        $(SI).atomic_work_item_fence($(SI).GLOBAL_MEM_FENCE, $(SI).memory_order_acq_rel, $(SI).memory_scope_device)
+end
+println("fence = ", FENCE)
 const TAG = get(ENV, "TAG", "v")
 const OUT = joinpath(@__DIR__, "results.csv")
 isfile(OUT) || open(io -> println(io, "tag,run,status,iter,obj,total_s,factorization_s,solve_s,eval_s,device,timestamp"), OUT, "w")
@@ -22,6 +33,6 @@ for k in 1:parse(Int, get(ENV, "REPS", "3"))
     catch e
         "ERROR:" * replace(sprint(showerror, e)[1:min(end, 150)], r"[,\n]" => ";") * ",,,,,,"
     end
-    line = "$TAG,$k,$row,$(replace(string(oneAPI.device()), ',' => ';')),$(round(Int, time()))"
+    line = "$TAG-$FENCE,$k,$row,$(replace(string(oneAPI.device()), ',' => ';')),$(round(Int, time()))"
     open(io -> println(io, line), OUT, "a"); println(line); flush(stdout)
 end
