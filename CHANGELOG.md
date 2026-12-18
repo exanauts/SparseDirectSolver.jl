@@ -5,6 +5,24 @@ All notable changes to SparseDirectSolver.jl are listed here. The format follows
 [Semantic Versioning](https://semver.org/). Task ids (`TNN`) refer to `TASKS.md`,
 whose Report blocks hold the details and the measurements.
 
+## [Unreleased]
+
+### Changed
+
+- The fused kernels poll their dependency counters with relaxed atomic loads, and
+  with an atomic add of zero every 64th poll, in place of an atomic add of zero at
+  every poll.
+- A `KKTSolver` refactorization on the fused pipeline waits for the device only
+  through its `info` read.
+- The fused pipeline's default tuning on AMD gfx94x (MI300 series, reported by the new
+  `device_arch(backend)`): 16K subtree budgets and fused-solve workgroup 256, with merged
+  wides, workgroup 256 and spin cap 16. Other AMD GPUs keep the previous profile.
+
+### Added
+
+- `solve!(K::KKTSolver, ...; synchronous = false)` returns once the solve is
+  queued.
+
 ## [0.4.1] - 2026-11-17
 
 ### Added

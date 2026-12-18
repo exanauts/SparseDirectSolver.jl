@@ -37,6 +37,9 @@ SparseDirectSolver.max_local_bytes(::ROCBackend) =
 # resident workgroups make progress while others spin (the fused solve of solve_alg = "algo1", T36)
 SparseDirectSolver.forward_progress(::ROCBackend) = true
 
+# the GCN architecture of the current device, for the per-architecture defaults of the fused pipeline
+SparseDirectSolver.device_arch(::ROCBackend) = HIP.gcn_arch(AMDGPU.device())
+
 # ---------------------------------------------------------------------------
 # vendor dense bindings (see `src/dense/vendor.jl` for the contracts)
 

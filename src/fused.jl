@@ -60,10 +60,14 @@ The measured per-architecture defaults — the single place they live.
 workgroup 128 (T34, measured on an H200; sm_70/80 not re-measured).
 1536-thread parts (sm_86/89, Blackwell workstation): merged wides, 8K budgets,
 solve workgroup 64 (T34 did not measure them).
-AMD (gfx906-measured): merged, 8K, workgroup 256, spin cap 16. A backend
-without a CUDA resident-thread count (`max_threads_per_multiprocessor` returns
-0: AMDGPU, oneAPI, Metal, the CPU backend, anything but CUDA) gets this AMD
-profile.
+AMD gfx94x (MI300 series, from `SparseDirectSolver.device_arch`): merged, 16K budgets, workgroup 256, spin cap
+16, fused-solve workgroup 256 (measured on an MI300X; on an MI210 with the agent-scope
+fence of #209 it is no better than the profile below, and on a Radeon VII and an
+RTX 3080 it is slower).
+AMD otherwise (gfx906-measured): merged, 8K, workgroup 256, spin cap 16. A
+backend without a CUDA resident-thread count (`max_threads_per_multiprocessor`
+returns 0: AMDGPU, oneAPI, Metal, the CPU backend, anything but CUDA) gets this
+AMD profile unless its architecture is one of the above.
 """
 function default_tuning(backend)
     # NVIDIA parts report their resident-thread count through the CUDA extension
@@ -71,6 +75,11 @@ function default_tuning(backend)
     if threads > 0
         return threads < 2048 ? SDSTuning(; wides = :merged, subtree_budgets = [8192]) :
                                 SDSTuning(; wides = :host, solve_workgroup = 128)
+    end
+    arch = SDS.device_arch(backend)
+    if startswith(arch, "gfx94")
+        return SDSTuning(; wides = :merged, subtree_budgets = [16384], workgroup = 256, spin_cap = 16,
+                         solve_workgroup = 256)
     end
     return SDSTuning(; wides = :merged, subtree_budgets = [8192], workgroup = 256, spin_cap = 16)
 end
@@ -550,7 +559,9 @@ end
         if li == 1
             tgt = nchild[v]
             pause = Int32(4)
-            while (Atomix.@atomic arrived[v] += Int32(0)) < tgt
+            npoll = Int32(0)
+            while _poll(arrived, v, npoll) < tgt
+                npoll += Int32(1)
                 z = Int32(0)
                 for _ in 1:pause
                     z += Int32(1)
@@ -628,7 +639,9 @@ end
             pv = Int(snparent[root])
             if pv > 0
                 pause = Int32(4)
-                while (Atomix.@atomic done[pv] += Int32(0)) == Int32(0)
+                npoll = Int32(0)
+                while _poll(done, pv, npoll) == Int32(0)
+                    npoll += Int32(1)
                     z = Int32(0)
                     for _ in 1:pause
                         z += Int32(1)
@@ -679,7 +692,9 @@ end
             pv = Int(snparent[v])
             if pv > 0
                 pause = Int32(4)
-                while (Atomix.@atomic done[pv] += Int32(0)) == Int32(0)
+                npoll = Int32(0)
+                while _poll(done, pv, npoll) == Int32(0)
+                    npoll += Int32(1)
                     z = Int32(0)
                     for _ in 1:pause
                         z += Int32(1)
@@ -1525,10 +1540,20 @@ const ROLE_WSIG = Int8(9)
     return nothing
 end
 
+# one poll of a dependency cell: a relaxed load, and every SPIN_RMW-th poll an atomic add of zero.
+# The relaxed load is the cheap poll (a third of the hand-off latency of the add on Intel GPUs), but
+# it may keep returning a stale cached value; the add reads the value at the device's coherence
+# point, so a spin cannot wait on a stale line for longer than SPIN_RMW polls.
+const SPIN_RMW = Int32(64)
+@inline _poll(arr, idx, npoll) = (npoll % SPIN_RMW == SPIN_RMW - Int32(1)) ?
+    (Atomix.@atomic arr[idx] += zero(eltype(arr))) : (Atomix.@atomic :monotonic arr[idx])
+
 # spin with backoff on an Int32 cell until it equals `target`; thread 1 only
 @inline function _spin_until_eq!(arr, idx, target, scratch, scap)
     pause = min(Int32(4), scap)
-    while (Atomix.@atomic arr[idx] += Int32(0)) != target
+    npoll = Int32(0)
+    while _poll(arr, idx, npoll) != target
+        npoll += Int32(1)
         z = Int32(0)                    # integer backoff: no Float64 in kernels (Metal)
         for _ in 1:pause
             z += Int32(1)

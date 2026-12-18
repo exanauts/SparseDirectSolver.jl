@@ -312,3 +312,60 @@ solve, at the edge of the 2% noise for the large ones. `graph_max_n` stays 0 in
 every default: one GPU, no sm_89/AMD numbers, no MadNLP end-to-end run with
 replay, and the gain is within what the T34 ground rules call a marginal win;
 turning it on for sm_90 is an owner decision.
+
+## MI300X (gfx942) and the gfx94x defaults, December 2026
+
+Measured end to end, not per refactorization: MadNLP on the 78k instance
+(CondensedPreset, SDSSolver, Float64, `tol = 1e-8`, 110 iterations in every run
+below), with madsuite-org/MadNLP.jl#808 (fewer host synchronizations) and an SDS
+tree carrying #207, #208, #210, #211 and this branch's polls. One process per
+sweep; each configuration was solved once to compile and once timed. Single
+runs, so treat differences under ~0.3 s as noise. Device: one AMD Instinct
+MI300X (a rented VM, exclusive).
+
+Starting point: `wides = :merged`, `subtree_budgets = [8192]`, `workgroup = 256`,
+`spin_cap = 16` (the Radeon VII champion above), #209's agent-scope fence,
+threaded ordering of #215 with 12 tasks. One knob changed per row:
+
+| configuration | total | factorization | solve |
+|---|---|---|---|
+| system-scope fence, solve workgroup 128 | 13.99 s | 6.32 s | 5.75 s |
+| agent-scope fence, solve workgroup 128 | 14.00 s | 6.14 s | 6.09 s |
+| solve workgroup 64 | 15.36 s | 6.34 s | 7.37 s |
+| **solve workgroup 256** | 12.55 s | 6.19 s | 4.98 s |
+| + spin cap 128 | 13.21 s | 6.42 s | 5.01 s |
+| + workgroup 128 | 13.26 s | 6.35 s | 5.01 s |
+| + **budgets 16K** | **11.24 s** | 5.90 s | 3.85 s |
+| + budgets 12K | 12.58 s | 6.19 s | 4.99 s |
+| + budgets 32K | 11.39 s | 6.08 s | 3.71 s |
+| + budgets 64K | 11.73 s | 6.48 s | 3.69 s |
+| + budgets [16K, 32K] | 11.47 s | 6.14 s | 3.73 s |
+| 16K, `nd_nseps = 2` | 13.09 s | 6.92 s | 4.56 s |
+| 16K, host wides | 12.00 s | 6.55 s | 3.86 s |
+| 16K, threaded ordering with 6 / 24 tasks | 11.92 / 11.84 s | 6.50 / 5.99 s | 3.92 / 3.91 s |
+| stock (non-fused) path | 34.39 s | 25.01 s | 7.87 s |
+
+The champion (merged wides, budgets 16K, workgroup 256, spin cap 16, solve
+workgroup 256) repeated at 11.32 / 11.50 / 11.68 s. On the MI300X the fence scope
+makes no difference, unlike the MI210 below. Most of the gain is in the solve
+(the triangular solves): solve workgroup 256 and the larger budget each take
+about 1 s off it. In an earlier sweep with the device defaults, libmetis
+against the threaded ordering with 16 tasks gave a first factorization of
+4.5–4.8 s against 2.3–2.5 s, and 15.5–15.7 s total against 13.8 s.
+
+**Do these settings transfer?** The same instance, each device's previous
+default against the champion above (libmetis ordering, two runs each):
+
+| GPU | previous default | MI300X champion |
+|---|---|---|
+| AMD Instinct MI300X | 15.5–15.7 s | 11.3–11.7 s (with the threaded ordering) |
+| AMD Instinct MI210 | 32.2 / 32.4 s | 28.9 / 28.8 s |
+| AMD Instinct MI210, with #209's agent-scope fence | 12.0 / 11.8 s | 12.4 / 11.9 s |
+| AMD Radeon VII | 18.0 / 17.6 s | 19.0 / 18.9 s |
+| NVIDIA RTX 3080 | 14.0 / 14.2 s | 14.8 / 14.8 s |
+| Intel Data Center GPU Max 1100 | 30.5 / 29.5 s | 30.3 / 30.7 s |
+
+They help only on gfx94x. On the MI210 the apparent gain disappears once the
+agent-scope fence of #209 is in, and the fence alone is worth 20 s there. So
+`default_tuning` applies them to `device_arch(backend)` starting with `gfx94`
+and nothing else.

@@ -105,6 +105,17 @@ per-architecture tuning (`Fused.default_tuning`) keys on it.
 max_threads_per_multiprocessor(backend) = 0
 
 """
+    device_arch(backend) -> String
+
+The architecture name of the device `backend` runs on, `""` when the backend
+does not report it. The AMDGPU extension returns the GCN architecture of the
+current device (`"gfx90a:sramecc+:xnack-"` on an MI210, `"gfx942:…"` on an
+MI300X); the fused pipeline's per-architecture tuning (`Fused.default_tuning`)
+keys on it.
+"""
+device_arch(backend) = ""
+
+"""
     forward_progress(backend) -> Bool
 
 Whether the device `backend` runs on keeps every launched workgroup that is
