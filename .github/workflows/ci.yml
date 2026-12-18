@@ -12,7 +12,7 @@ on:
         required: true
         default: 'variants'
         type: choice
-        options: ['variants', 'solve', 'solveprobe', 'solvecap', 'fence', 'fenceab', 'nosync', 'rmw', 'tnd', 'tndcpu']
+        options: ['variants', 'solve', 'solveprobe', 'solvecap', 'fence', 'fenceab', 'nosync', 'rmw', 'tnd', 'tndcpu', 'tndcore']
 
 jobs:
   intel-bench:
@@ -146,6 +146,26 @@ jobs:
           WITH_ONEAPI=2 N=70 REPS=10 NTASKS=16 julia -t auto --project=bench/carp bench/carp/tnd_stress.jl 2>&1 | tail -4; c=${PIPESTATUS[0]}
           echo "exit without=$a with=$b garbage=$c"
           exit $(( a || b || c ))
+      - name: threaded nested dissection crash, core backtrace
+        if: inputs.job == 'tndcore'
+        shell: bash
+        run: |
+          cat /proc/sys/kernel/core_pattern; which gdb || true; ulimit -c unlimited; ulimit -c
+          git clone -q https://github.com/madsuite-org/MadNLP.jl bench/carp/madnlp-nosync
+          git -C bench/carp/madnlp-nosync checkout -q carp/nosync
+          mkdir -p bench/carp-ns
+          cp bench/carp/acopf.jl bench/carp/MadCoreKA.jl bench/carp/tnd.jl bench/carp-ns/
+          sed -e 's|path = "madnlp/|path = "../carp/madnlp-nosync/|' bench/carp/Project.toml > bench/carp-ns/Project.toml
+          julia --project=bench/carp-ns -e 'using Pkg; Pkg.instantiate()'
+          cd bench/carp-ns
+          GPU=intel KS=8 julia -t auto --project=. tnd.jl > tnd.out 2>&1; rc=$?
+          tail -5 tnd.out; echo "rc=$rc"
+          ls -la core* 2>/dev/null; (coredumpctl list --no-pager 2>/dev/null | tail -3) || true
+          core=$(ls -t core* 2>/dev/null | head -1)
+          if [ -n "$core" ] && command -v gdb >/dev/null; then
+            gdb -batch -ex "info threads" -ex "thread apply all bt 12" "$(which julia)" "$core" 2>&1 | grep -vE "^\[New LWP|^$" | head -300
+          fi
+          exit 0
       - uses: actions/upload-artifact@v4
         if: always()
         with:
