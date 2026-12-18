@@ -213,6 +213,7 @@ function _threaded_nd_perm(P::SymmetricPattern, opts::Options)
     # SDS_ND_NOFIN=1 only its finalizers
     nogc = get(ENV, "SDS_ND_NOGC", "0") == "1"
     nofin = get(ENV, "SDS_ND_NOFIN", "0") == "1"
+    get(ENV, "SDS_ND_NOPOOL", "0") == "1" && (MetisPort.POOL_ENABLED[] = false)
     nogc && GC.enable(false)
     nofin && GC.enable_finalizers(false)
     perm, _ = try
