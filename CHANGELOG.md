@@ -13,6 +13,12 @@ whose Report blocks hold the details and the measurements.
   7% faster on an MI210 for pglib case78484 through MadNLP, and faster on an Intel Max 1100
   (`bench/ARCH-TUNING.md`). Measured with, and depends on, the agent-scope AMDGPU `device_fence`
   of #209.
+### Added
+
+- `"nd_threaded"` (and `SDSTuning(nd_threaded = 1)`): with `1`, nested dissection runs on a Julia
+  translation of `METIS_NodeND` (`ThreadedND.nodend`) that orders the two halves of every large
+  block on separate threads, when Julia runs with more than one thread. The ordering is of METIS
+  quality but not identical to libmetis'. The default `0` calls libmetis.
 
 ## [0.4.1] - 2026-11-17
 
