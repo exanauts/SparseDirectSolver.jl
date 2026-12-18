@@ -594,7 +594,7 @@ Accepted values:
   on the scaled matrix with matching; default [`PIVOT_PAIR_TOLERANCE`](@ref));
 * `"nd_threaded"` (beyond cuDSS): `k ≥ 1` runs the nested dissection of
   `reordering_alg = "algo4"` (and the default ordering where it picks nested
-  dissection) on [`ThreadedND.nodend`](@ref SparseDirectSolver.ThreadedND.nodend),
+  dissection) on `ThreadedND.nodend`,
   a Julia translation of `METIS_NodeND` that orders the halves of large blocks on
   separate tasks, at most `k` blocks at a time (Julia's threads run them); `0`
   (default) calls libmetis. The threaded ordering is of METIS quality but not identical to
