@@ -1564,6 +1564,64 @@ const SPIN_RMW = Int32(64)
     return nothing
 end
 
+# one read of a dependency cell at the device's coherence point
+@inline _rdy(arr, idx, target) = (Atomix.@atomic arr[idx] += zero(eltype(arr))) == target
+
+# whether role G can run now: not run yet, and every counter its waits test is at the target (the same
+# conditions as the spins in fused_fact_kernel!); thread 1 only
+@inline function _role_ready(G, rdone, role, ra, rb, rc, nchild, arrived, ea_left, panel_done, trsm_left,
+                             cb_done, pl_c, wbase, wupd, wpdone2, wtrsml, wcbl, wcell, wcbase, front_nrows,
+                             front_ncols)
+    rdone[G] != Int32(0) && return false
+    r = role[G]
+    v = Int(ra[G])
+    if r == ROLE_EA
+        e0 = Int(rb[G])
+        for e in e0:(e0 + Int(rc[G]) - 1)
+            _rdy(cb_done, Int(pl_c[e]), Int32(1)) || return false
+        end
+        return true
+    elseif r == ROLE_PANEL_B
+        return _rdy(arrived, v, nchild[v])
+    elseif r == ROLE_PANEL_C
+        return _rdy(ea_left, v, Int32(0))
+    elseif r == ROLE_TRSM
+        return _rdy(panel_done, v, Int32(1))
+    elseif r == ROLE_TILE
+        return _rdy(trsm_left, v, Int32(0))
+    elseif r == ROLE_WPANEL
+        k = Int(rb[G])
+        return k == 1 ? _rdy(ea_left, v, Int32(0)) : _rdy(wupd, Int(wbase[v]) + k, Int32(0))
+    elseif r == ROLE_WTRSM
+        return _rdy(wpdone2, Int(wbase[v]) + Int(rc[G]), Int32(1))
+    elseif r == ROLE_WTILE
+        tii = Int(rb[G])
+        k = Int(rc[G]) ÷ 1024
+        tjj = Int(rc[G]) % 1024
+        _rdy(wtrsml, Int(wbase[v]) + k, Int32(0)) || return false
+        if k > 1
+            f = Int(front_nrows[v])
+            w = Int(front_ncols[v])
+            c0 = (k - 1) * 64
+            rb0 = c0 + min(64, w - c0)
+            i0 = rb0 + (tii - 1) * TILE
+            j0 = rb0 + (tjj - 1) * TILE
+            nc = cld(f, TILE)
+            b = Int(wcbase[v])
+            for J in (j0 ÷ TILE + 1):(min(j0 + TILE, f) - 1) ÷ TILE + 1
+                for I in max(J, i0 ÷ TILE + 1):(min(i0 + TILE, f) - 1) ÷ TILE + 1
+                    _rdy(wcell, b + SDS._packed(I, J, nc), Int32(k - 1)) || return false
+                end
+            end
+        end
+        return true
+    elseif r == ROLE_WSIG
+        sl = Int(wbase[v]) + Int(rb[G])
+        return _rdy(wpdone2, sl, Int32(1)) && _rdy(wtrsml, sl, Int32(0)) && _rdy(wcbl, v, Int32(0))
+    end
+    return true
+end
+
 @kernel function fused_fact_kernel!(factor, stack, pcb, info, @Const(nzval), @Const(amap), @Const(amap_ptr),
                                     @Const(amap_src), @Const(cb2), @Const(wt), @Const(role), @Const(ra), @Const(rb), @Const(rc),
                                     @Const(nchild), arrived, ea_left, panel_done, trsm_left, tiles_left,
@@ -1574,7 +1632,8 @@ end
                                     @Const(wbase), wupd, wpdone2, wtrsml, wcbl, scap, epsc, d, @Const(super_ptr),
                                     @Const(pl_c), @Const(pl_q0), @Const(pl_q1), wcell, @Const(wcbase),
                                     @Const(psg), pivot_kind, gpiv, @Const(psgo), @Const(gperm), @Const(aux),
-                                    prm::SDS._LDLTDevice, ::Val{LDL}, ::Val{WG}, ::Val{PIV}) where {LDL, WG, PIV}
+                                    rdone, prm::SDS._LDLTDevice, ::Val{LDL}, ::Val{WG}, ::Val{PIV},
+                                    ::Val{TRY}) where {LDL, WG, PIV, TRY}
     @uniform TT = eltype(factor)
     @uniform RT = real(eltype(factor))
     @uniform IT = eltype(front_ptr)
@@ -1590,7 +1649,19 @@ end
     lpv = @localmem TT (PIV ? SDS._LT_NPV : 1,)
     red = @localmem RT (PIV ? 3 * WG : 1,)
     redi = @localmem IT (PIV ? 2 * WG : 1,)
+    go = @localmem Int32 (1,)
     @inbounds begin
+    if TRY
+        # spin-free rounds: a role runs only if it has not run yet and every counter it would wait on
+        # is already at its target; otherwise its workgroup exits and a later round retries it
+        if li == 1
+            go[1] = _role_ready(G, rdone, role, ra, rb, rc, nchild, arrived, ea_left, panel_done, trsm_left,
+                                cb_done, pl_c, wbase, wupd, wpdone2, wtrsml, wcbl, wcell, wcbase,
+                                front_nrows, front_ncols) ? Int32(1) : Int32(0)
+        end
+        @synchronize
+    end
+    if !TRY || go[1] != Int32(0)
         r = role[G]
         if r == ROLE_EA
             # extend-add, parent pull (T35): one block of the parent's columns; the children in child_list
@@ -2232,6 +2303,11 @@ end
                 pv > 0 && (Atomix.@atomic arrived[pv] += Int32(1))
             end
         end
+        if TRY && li == 1
+            rdone[G] = Int32(1)
+            Atomix.@atomic rdone[length(rdone)] += Int32(-1)
+        end
+    end
     end
 end
 
@@ -2691,6 +2767,9 @@ function build_fused_plan(s; ldl::Bool = false, inkernel_wides::Union{Nothing, B
             # the kernel object and its Val parameters, typed in the plan so that the launch
             # in refact_fused_launches! is statically dispatched (T34: no boxing of its arguments)
             kfact = fused_fact_kernel!(backend, wgf), ldlv = Val(ldl), wgv = Val(wgf),
+            # spin-free rounds (SPIN_FREE): done flag per role, and in the last slot minus the roles done
+            rdone = KA.zeros(backend, Int32, length(role) + 1), srounds = Ref(0),
+            swin = Tuple{Int, Int}[],
             # the extend-add lists and the wide-tile cell counters (T35)
             pl_c = _dvec(backend, pl_c), pl_q0 = _dvec(backend, pl_q0),
             pl_q1 = _dvec(backend, pl_q1), wcell = KA.zeros(backend, Int32, max(nwcells, 1)),
@@ -2706,11 +2785,110 @@ function build_fused_plan(s; ldl::Bool = false, inkernel_wides::Union{Nothing, B
             piv = pivot, pivv = Val(pivot), prm, psgo)
 end
 
+# Spin-free factorization (prototype): instead of one launch whose workgroups wait on each other, the
+# fused kernel is launched in rounds; in each round every role whose inputs are complete runs and the
+# others exit at once. The first factorization launches one round at a time and counts them; later
+# ones launch that many rounds, then check (one host read) and add rounds until every role has run.
+const SPIN_FREE = Ref(false)
+const SPIN_FREE_STATS = Ref{Any}((rounds = 0, extra = 0))
+const SF_INCOMPLETE = typemin(Int32)    # the info of a spin-free factorization with roles left
+const SF_LATE = Ref(4)
+const SF_MISSES = Ref(0)                # factorizations that needed rounds after their windows
+_sf_active(fp) = SPIN_FREE[] && length(fp.segments) == 1 && isempty(fp.segments[1][3])
+_sf_left(fp, count) = Int(Array(view(fp.rdone, length(fp.rdone):length(fp.rdone)))[1]) + count
+
+function _spinfree_rounds!(launch, fp, base, count)
+    count > 0 || return nothing
+    fill!(fp.rdone, Int32(0))
+    if fp.srounds[] == 0                 # calibration: one host read per round
+        rnd = zeros(Int, count)          # the round each role ran in
+        R = 0
+        while true
+            launch(base, count, Val(true))
+            R += 1
+            h = Array(fp.rdone)
+            for i in 1:count
+                (rnd[i] == 0 && h[base + i] != 0) && (rnd[i] = R)
+            end
+            h[end] + count == 0 && break
+            R > 1_000_000 && error("spin-free rounds did not converge")
+        end
+        fp.srounds[] = R
+        # each later round launches the roles that ran here from SF_LATE rounds before it to one round after it
+        empty!(fp.swin)
+        for k in 1:R
+            lo = findfirst(q -> k - SF_LATE[] <= q <= k + 1, rnd)
+            hi = findlast(q -> k - SF_LATE[] <= q <= k + 1, rnd)
+            push!(fp.swin, lo === nothing ? (1, 0) : (lo, hi))
+        end
+    else
+        for (lo, hi) in fp.swin
+            hi >= lo && launch(base + lo - 1, hi - lo + 1, Val(true))
+        end
+    end
+    SPIN_FREE_STATS[] = (rounds = fp.srounds[], extra = 0, roles = count,
+                         launched = sum(((lo, hi),) -> max(hi - lo + 1, 0), fp.swin; init = 0))
+    return nothing
+end
+
+@kernel function _sf_flag_kernel!(info, slot, @Const(rdone), count)
+    if @index(Global, Linear) == 1
+        @inbounds (rdone[length(rdone)] + count != Int32(0)) && (info[slot] = SF_INCOMPLETE)
+    end
+end
+
+# after the statistics: mark the reduced info when roles are left (read with the info, no extra read)
+function _sf_flag!(s, fp)
+    N, S = s.numeric, s.symbolic
+    _sf_flag_kernel!(KA.get_backend(N.info), 32)(N.info, SDS.nsupernodes(S) + 1, fp.rdone,
+                                                Int32(fp.segments[1][2]); ndrange = 32)
+    return nothing
+end
+
+# the info said roles are left: one more round at a time until none are, then the work after the
+# factorization again; the calibrated round count grows by the rounds this took
+function _spinfree_complete!(s, nzval, fp, invertf)
+    N, S = s.numeric, s.symbolic
+    base, count = fp.segments[1][1], fp.segments[1][2]
+    extra = 0
+    while true
+        _fact_launch!(s, nzval, fp, base, count, Val(true))
+        extra += 1
+        _sf_left(fp, count) == 0 && break
+    end
+    SF_MISSES[] += 1
+    SPIN_FREE_STATS[] = (rounds = fp.srounds[], extra = extra, misses = SF_MISSES[])
+    SDS.assemble_schur!(N, S, nzval)
+    SDS.cholesky_stats!(N, S)
+    invertf === nothing || invertf()
+    return Int(SDS._numeric_info!(N, S, true))
+end
+
 # the fused factorization of `nzval`; returns the info (one host read after the launches of
 # `refact_fused_launches!`). The inverses of the solve are the caller's (`build_inverse`).
 function refact_fused!(s, nzval, fp)
     refact_fused_launches!(s, nzval, fp)
-    return SDS._numeric_info!(s.numeric, s.symbolic, true)
+    info = SDS._numeric_info!(s.numeric, s.symbolic, true)
+    info == SF_INCOMPLETE && return _spinfree_complete!(s, nzval, fp, nothing)
+    return info
+end
+
+# one launch of the fused factorization kernel over the roles base+1 .. base+count
+function _fact_launch!(s, nzval, fp, base, count, tryv)
+    N, S = s.numeric, s.symbolic
+    gpiv, psgo, gperm, aux = _fused_pivot_args(fp.pivv, N, S, fp)
+    fp.kfact(N.factor, N.stack, fp.pcb, N.info, nzval, S.amap, S.amap_ptr,
+        S.amap_src, fp.cb2, fp.wt, fp.role, fp.ra, fp.rb, fp.rc, fp.nchild,
+        fp.arrived, fp.ea, fp.pdone, fp.trsm, fp.tiles, fp.tiles_base, fp.cbd,
+        S.snparent, S.front_ptr, S.front_nrows, S.front_ncols,
+        S.cb_ptr, S.child_ptr, S.child_list, S.relind_ptr, S.relind,
+        Int32(base), fp.wbase, fp.wupd, fp.wpd, fp.wtl, fp.wcb,
+        fp.scap, real(eltype(N.factor))(fp.pivot_eps), N.d,
+        S.super_ptr, fp.pl_c, fp.pl_q0, fp.pl_q1, fp.wcell,
+        fp.wcbase, fp.psg, N.pivot_kind, gpiv, psgo, gperm, aux,
+        fp.rdone, fp.prm, fp.ldlv, fp.wgv, fp.pivv, tryv;
+        ndrange = fp.wgf * count)
+    return nothing
 end
 
 # the arrays only the pivoted fused kernel reads (`gpiv`, `psgo`, `gperm`, `aux`; issue #167). Without pivoting
@@ -2760,19 +2938,12 @@ function refact_fused_launches!(s, nzval, fp)
     # destructured, not splatted into the launch: a splat into this many arguments is not inlined, and the launch
     # would box its arguments
     gpiv, psgo, gperm, aux = _fused_pivot_args(fp.pivv, N, S, fp)
+    launch(base, count, tryv) = _fact_launch!(s, nzval, fp, base, count, tryv)
+    if _sf_active(fp)
+        _spinfree_rounds!(launch, fp, fp.segments[1][1], fp.segments[1][2])
+    else
     for (base, count, gwides) in fp.segments
-        count > 0 &&
-            fp.kfact(N.factor, N.stack, fp.pcb, N.info, nzval, S.amap, S.amap_ptr,
-                                             S.amap_src, fp.cb2, fp.wt, fp.role, fp.ra, fp.rb, fp.rc, fp.nchild,
-                                             fp.arrived, fp.ea, fp.pdone, fp.trsm, fp.tiles, fp.tiles_base, fp.cbd,
-                                             S.snparent, S.front_ptr, S.front_nrows, S.front_ncols,
-                                             S.cb_ptr, S.child_ptr, S.child_list, S.relind_ptr, S.relind,
-                                             Int32(base), fp.wbase, fp.wupd, fp.wpd, fp.wtl, fp.wcb,
-                                             fp.scap, real(eltype(N.factor))(fp.pivot_eps), N.d,
-                                             S.super_ptr, fp.pl_c, fp.pl_q0, fp.pl_q1, fp.wcell,
-                                             fp.wcbase, fp.psg, N.pivot_kind, gpiv, psgo, gperm, aux,
-                                             fp.prm, fp.ldlv, fp.wgv, fp.pivv;
-                                             ndrange = fp.wgf * count)
+        count > 0 && launch(base, count, Val(false))
         for v in gwides                              # host-wide fronts at the segment boundary
             if fp.ldl && fp.ldl_potrf
                 _factor_panel_c_ldl_potrf!(N, S, fp, v, p, backend)
@@ -2783,6 +2954,7 @@ function refact_fused_launches!(s, nzval, fp)
             signal_kernel!(backend, 32)(fp.cbd, fp.arrived, S.snparent, v; ndrange = 32)
         end
     end
+    end
     SDS.assemble_schur!(N, S, nzval)
     # the stats kernel ALSO reduces the per-front info into info[ns + 1], which
     # _numeric_info! reads -- LDL needs that reduction too: without it a zero/NaN
@@ -2791,6 +2963,7 @@ function refact_fused_launches!(s, nzval, fp)
     # fields are Cholesky-interpretation garbage; inertia comes from the signs of
     # d (`getparam(F, "inertia")` of a FusedSolver), never from these stats.
     SDS.cholesky_stats!(N, S)
+    _sf_active(fp) && _sf_flag!(s, fp)
     return nothing
 end
 
@@ -3175,6 +3348,13 @@ _graph_solve_ok(F::FusedSolver) = _graph_size_ok(F)
 # capture fails (the phase then launches eagerly, as without the tuning)
 _capture(F::FusedSolver, f) = something(SDS.capture_graph(F.inner.backend, f), false)
 
+function _sf_info(F::FusedSolver)
+    s = F.inner
+    info = Int(SDS._numeric_info!(s.numeric, s.symbolic, true))
+    info == SF_INCOMPLETE && return _spinfree_complete!(s, F.nzval, F.fp, F.fs.invert!)
+    return info
+end
+
 function _fused_refactor!(F::FusedSolver)
     s = F.inner
     # the first factorization runs eagerly (it compiles the kernels a capture records)
@@ -3186,11 +3366,11 @@ function _fused_refactor!(F::FusedSolver)
         end
         if F.gfact !== false
             F.gfact()
-            return Int(SDS._numeric_info!(s.numeric, s.symbolic, true))
+            return _sf_info(F)
         end
     end
     _fused_launches!(s, F.nzval, F.fp, F.fs.invert!)
-    return Int(SDS._numeric_info!(s.numeric, s.symbolic, true))
+    return _sf_info(F)
 end
 
 function _fused_factorize!(F::FusedSolver, p::SDS.Phase)

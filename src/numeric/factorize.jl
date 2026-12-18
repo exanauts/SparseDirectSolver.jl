@@ -414,7 +414,8 @@ function _numeric_info!(N::Numeric, S::Symbolic, read::Bool)
     return 0
 end
 
-_original_column(S::Symbolic, k::Integer) = k == 0 ? 0 : S.partition.perm[k]
+# typemin(Int32): the fused spin-free factorization's "roles left" mark (Fused.SF_INCOMPLETE), passed through
+_original_column(S::Symbolic, k::Integer) = k == 0 ? 0 : k == typemin(Int32) ? Int(k) : S.partition.perm[k]
 
 """
     member_info!(info, numeric, symbolic) -> info
