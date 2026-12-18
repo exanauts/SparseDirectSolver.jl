@@ -117,6 +117,31 @@ end
     @test SDS.nd_algorithm(10, -1, 4, 3).seed == 3
     @test SDS.nd_algorithm(10, -1, 4, -1).seed == -1
 
+    # the threaded translation of METIS_NodeND: a permutation whose fill is within METIS' own spread of
+    # libmetis', with or without vertex weights, the same for a given number of tasks whatever the
+    # scheduling, and the option routes nested dissection to it
+    @testset "threaded nested dissection" begin
+        for (name, A) in (("lap2d", laplacian2d(60, 60)), ("lap3d", laplacian3d(14, 14, 14)),
+                          ("kkt", kkt_matrix(600, 200, 1.0e-8)))
+            P = SDS.SymmetricPattern(SDS.CSR(A), "S"; view = 'F')
+            S = SparseMatrixCSC(P)
+            perm, iperm = SDS.ThreadedND.nodend(S; ntasks = 4)
+            @test isperm(perm)
+            @test iperm == invperm(perm)
+            fill_t = SDS.evaluate_ordering(P, perm).nnz_L
+            fill_m = SDS.compute_ordering(P, Options(); alg = :nd).stats.nnz_L
+            @test fill_t <= 1.15 * fill_m
+            pw, _ = SDS.ThreadedND.nodend(S; vwgt = fill(2, size(S, 1)), nseps = 2, ufactor = 100, seed = 3)
+            @test isperm(pw)
+            @test SDS.ThreadedND.nodend(S; ntasks = 4)[1] == perm
+            @test isperm(SDS.ThreadedND.nodend(S; ntasks = 1)[1])
+            ord = SDS.compute_ordering(P, Options(reordering_alg = "algo4", nd_threaded = 4))
+            @test ord.perm == perm
+            @test ord.alg_used === :nd
+        end
+        @test SDS.ThreadedND.nodend(spzeros(0, 0)) == (Int[], Int[])
+    end
+
     @testset "user_perm" begin
         A = laplacian2d(7, 6)
         n = size(A, 1)

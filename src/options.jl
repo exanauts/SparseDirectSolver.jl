@@ -45,11 +45,11 @@ const CUDSS08_DATA_PARAMETERS = ("ir_n_steps", "ubatch_mask", "flops")
 
 Parameters beyond cuDSS (PLAN §1.7): the data parameters `"pivot_sign"` (input)
 and `"pivot_stats"` (output), and the configuration parameters `"ir_mode"`,
-`"factor_precision"`, `"amalgamation"`, `"schedule"`, `"pivot_pairs"` and
-`"pivot_pair_tolerance"`.
+`"factor_precision"`, `"amalgamation"`, `"schedule"`, `"pivot_pairs"`,
+`"pivot_pair_tolerance"` and `"nd_threaded"`.
 """
 const EXTRA_PARAMETERS = ("pivot_sign", "pivot_stats", "ir_mode", "factor_precision",
-                          "amalgamation", "schedule", "pivot_pairs", "pivot_pair_tolerance")
+                          "amalgamation", "schedule", "pivot_pairs", "pivot_pair_tolerance", "nd_threaded")
 
 """
     default_pivot_epsilon(T) -> Float64
@@ -135,6 +135,7 @@ defaults below. Keyword arguments are applied through [`setparam!`](@ref), so
 | `schedule` | `SCHEDULE_AUTO` | the subtree + level schedule (`"syncfree"` raises at the analysis; `"subtree+level"` is rejected) |
 | `pivot_pairs` | `PIVOT_PAIRS_DEFAULT` | 2×2 pivot pairs in the analysis of `"S"`/`"H"` (structurally zero pivots; `"all"`: every candidate; with matching `"algo5"`/`"algo6"`: from the cycles of the matching); decided from the values present at analysis: an all-zero `nzval` gives no pairs, an undefined one arbitrary pairs |
 | `pivot_pair_tolerance` | `1e-6` ([`PIVOT_PAIR_TOLERANCE`](@ref)) | relative diagonal size below which a row is a 2×2 candidate |
+| `nd_threaded` | `0` | nested dissection by libmetis (`k ≥ 1`: the threaded ordering, at most `k` blocks at a time) |
 | `regime_c_width` | `64` | fronts wider than this go to regime C (vendor dense calls) |
 | `regime_c_rows` | `512` | fronts with more rows than this go to regime C |
 | `subtree_budgets` | `[16384, 32768, 49152]` | regime A local-memory budgets in bytes (kernel classes of 8 to 64 KiB); the defaults are clamped to the backend's local memory per workgroup, an explicit budget above it is an `InvalidValueError`; empty disables regime A |
@@ -187,6 +188,7 @@ mutable struct Options
     schedule::ScheduleKind
     pivot_pairs::PivotPairsMode
     pivot_pair_tolerance::Float64
+    nd_threaded::Int
     # analysis tuning knobs of the schedule (T07; not parameter strings)
     regime_c_width::Int
     regime_c_rows::Int
@@ -207,7 +209,7 @@ mutable struct Options
             REORDERING_DEFAULT, FACTORIZATION_DEFAULT, SOLVE_DEFAULT, MATCHING_NONE,
             0, 0, 0.0, PIVOT_AUTO, 0.01, nothing, PIVOT_EPSILON_DEFAULT, -1,
             0, 0, 1, 0, 0, 10, 0, -1, 1, 0, 0, -1, -1, -1,
-            IR_PLAIN, nothing, DEFAULT_AMALGAMATION, SCHEDULE_AUTO, PIVOT_PAIRS_DEFAULT, PIVOT_PAIR_TOLERANCE,
+            IR_PLAIN, nothing, DEFAULT_AMALGAMATION, SCHEDULE_AUTO, PIVOT_PAIRS_DEFAULT, PIVOT_PAIR_TOLERANCE, 0,
             64, 512, copy(DEFAULT_SUBTREE_BUDGETS), SUBTREE_PARALLELISM, 0, -1,
             nothing, nothing, nothing, nothing, nothing, nothing,
         )
@@ -331,6 +333,7 @@ const PARAMETER_SPECS = Dict{String, ParameterSpec}(
     "schedule" => ParameterSpec(:config, :port, :schedule),
     "pivot_pairs" => ParameterSpec(:config, :port, :pivot_pairs),
     "pivot_pair_tolerance" => ParameterSpec(:config, :port, :pivot_pair_tolerance),
+    "nd_threaded" => ParameterSpec(:config, :port, :nd_threaded),
 )
 
 """
@@ -425,6 +428,7 @@ for (field, lo, hi, expected) in (
         (:nd_ubfactor, -1, typemax(Int), "-1 (library default) or an integer ≥ 0"),
         # nd_nseps has a dedicated method below: 0 is in [-1, typemax] but invalid
         (:nd_seed, -1, typemax(Int), "-1 (library default) or an integer ≥ 0"),
+        (:nd_threaded, 0, typemax(Int), "0 (libmetis) or an integer ≥ 1 (blocks ordered at a time)"),
     )
     @eval _parse_option(::Val{$(QuoteNode(field))}, value, _) =
         _parse_int($(String(field)), value, $lo, $hi, $expected)
@@ -588,6 +592,13 @@ Accepted values:
 * `"pivot_pair_tolerance"` (beyond cuDSS): a finite real `≥ 0`, the relative
   diagonal size `τ` below which a row is a 2×2 candidate (`|aᵢᵢ| ≤ τ maxⱼ≠ᵢ |aᵢⱼ|`,
   on the scaled matrix with matching; default [`PIVOT_PAIR_TOLERANCE`](@ref));
+* `"nd_threaded"` (beyond cuDSS): `k ≥ 1` runs the nested dissection of
+  `reordering_alg = "algo4"` (and the default ordering where it picks nested
+  dissection) on `ThreadedND.nodend`,
+  a Julia translation of `METIS_NodeND` that orders the halves of large blocks on
+  separate tasks, at most `k` blocks at a time (Julia's threads run them); `0`
+  (default) calls libmetis. The threaded ordering is of METIS quality but not identical to
+  libmetis;
 * `"factor_precision"`: `Float32`, `Float64` or `nothing`;
 * `"amalgamation"`: a `NamedTuple` with any of `max_width`, `zero_fraction`, `min_width`;
 * `"user_perm"`, `"user_nd_partition_tree"`: an integer vector (host or device), or `nothing`;
