@@ -27,8 +27,9 @@ base = (wides = :merged, subtree_budgets = [8192], workgroup = 256, spin_cap = 1
 run1(nt) = madnlp(acopf(data, Float64; backend = BACKEND); preset = MadNLPCore.CondensedPreset, linear_solver = MadCore.SDSSolver,
                   tol = 1e-8, sds_fused = true, print_level = MadCore.ERROR, max_iter = 3000,
                   sds_tuning = SDSTuning(; base..., nd_threaded = nt))
-println("threads = ", Threads.nthreads())
-for rnd in 1:2, nt in (0, 1)
+println("threads = ", Threads.nthreads(), " settings ", get(ENV, "KS", "0,8"))
+const KS = parse.(Int, split(get(ENV, "KS", "0,8"), ","))
+for rnd in 1:2, nt in KS
     run1(nt)                                    # warm-up for this setting
     empty!(TS)
     t = @elapsed (r = run1(nt))
