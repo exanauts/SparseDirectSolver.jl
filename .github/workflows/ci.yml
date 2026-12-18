@@ -12,7 +12,7 @@ on:
         required: true
         default: 'variants'
         type: choice
-        options: ['variants', 'solve', 'solveprobe', 'solvecap', 'fence', 'fenceab', 'nosync', 'rmw', 'tnd']
+        options: ['variants', 'solve', 'solveprobe', 'solvecap', 'fence', 'fenceab', 'nosync', 'rmw', 'tnd', 'tndcpu']
 
 jobs:
   intel-bench:
@@ -133,6 +133,17 @@ jobs:
           julia --project=bench/carp-ns -e 'using Pkg; Pkg.instantiate()'
           nproc
           GPU=intel julia -t auto --project=bench/carp-ns bench/carp-ns/tnd.jl 2>&1 | tee bench/carp/results.log; exit ${PIPESTATUS[0]}
+      - name: threaded nested dissection stress, without and with oneAPI loaded
+        if: inputs.job == 'tndcpu'
+        shell: bash
+        run: |
+          julia --project=bench/carp -e 'using Pkg; Pkg.instantiate()'
+          echo "=== without oneAPI"
+          N=70 REPS=10 NTASKS=16 julia -t auto --project=bench/carp bench/carp/tnd_stress.jl 2>&1 | tail -4; a=${PIPESTATUS[0]}
+          echo "=== with oneAPI"
+          WITH_ONEAPI=1 N=70 REPS=10 NTASKS=16 julia -t auto --project=bench/carp bench/carp/tnd_stress.jl 2>&1 | tail -4; b=${PIPESTATUS[0]}
+          echo "exit without=$a with=$b"
+          exit $(( a || b ))
       - uses: actions/upload-artifact@v4
         if: always()
         with:
