@@ -135,7 +135,7 @@ defaults below. Keyword arguments are applied through [`setparam!`](@ref), so
 | `schedule` | `SCHEDULE_AUTO` | the subtree + level schedule (`"syncfree"` raises at the analysis; `"subtree+level"` is rejected) |
 | `pivot_pairs` | `PIVOT_PAIRS_DEFAULT` | 2×2 pivot pairs in the analysis of `"S"`/`"H"` (structurally zero pivots; `"all"`: every candidate; with matching `"algo5"`/`"algo6"`: from the cycles of the matching); decided from the values present at analysis: an all-zero `nzval` gives no pairs, an undefined one arbitrary pairs |
 | `pivot_pair_tolerance` | `1e-6` ([`PIVOT_PAIR_TOLERANCE`](@ref)) | relative diagonal size below which a row is a 2×2 candidate |
-| `nd_threaded` | `0` | nested dissection by libmetis (`1`: the threaded ordering when Julia runs with several threads) |
+| `nd_threaded` | `0` | nested dissection by libmetis (`k ≥ 1`: the threaded ordering, at most `k` blocks at a time) |
 | `regime_c_width` | `64` | fronts wider than this go to regime C (vendor dense calls) |
 | `regime_c_rows` | `512` | fronts with more rows than this go to regime C |
 | `subtree_budgets` | `[16384, 32768, 49152]` | regime A local-memory budgets in bytes (kernel classes of 8 to 64 KiB); the defaults are clamped to the backend's local memory per workgroup, an explicit budget above it is an `InvalidValueError`; empty disables regime A |
@@ -428,7 +428,7 @@ for (field, lo, hi, expected) in (
         (:nd_ubfactor, -1, typemax(Int), "-1 (library default) or an integer ≥ 0"),
         # nd_nseps has a dedicated method below: 0 is in [-1, typemax] but invalid
         (:nd_seed, -1, typemax(Int), "-1 (library default) or an integer ≥ 0"),
-        (:nd_threaded, 0, 1, "0 or 1"),
+        (:nd_threaded, 0, typemax(Int), "0 (libmetis) or an integer ≥ 1 (blocks ordered at a time)"),
     )
     @eval _parse_option(::Val{$(QuoteNode(field))}, value, _) =
         _parse_int($(String(field)), value, $lo, $hi, $expected)
@@ -592,12 +592,12 @@ Accepted values:
 * `"pivot_pair_tolerance"` (beyond cuDSS): a finite real `≥ 0`, the relative
   diagonal size `τ` below which a row is a 2×2 candidate (`|aᵢᵢ| ≤ τ maxⱼ≠ᵢ |aᵢⱼ|`,
   on the scaled matrix with matching; default [`PIVOT_PAIR_TOLERANCE`](@ref));
-* `"nd_threaded"` (beyond cuDSS): `1` runs the nested dissection of
+* `"nd_threaded"` (beyond cuDSS): `k ≥ 1` runs the nested dissection of
   `reordering_alg = "algo4"` (and the default ordering where it picks nested
   dissection) on [`ThreadedND.nodend`](@ref SparseDirectSolver.ThreadedND.nodend),
   a Julia translation of `METIS_NodeND` that orders the halves of large blocks on
-  separate threads, when Julia runs with more than one thread; `0` (default)
-  calls libmetis. The threaded ordering is of METIS quality but not identical to
+  separate tasks, at most `k` blocks at a time (Julia's threads run them); `0`
+  (default) calls libmetis. The threaded ordering is of METIS quality but not identical to
   libmetis;
 * `"factor_precision"`: `Float32`, `Float64` or `nothing`;
 * `"amalgamation"`: a `NamedTuple` with any of `max_width`, `zero_fraction`, `min_width`;

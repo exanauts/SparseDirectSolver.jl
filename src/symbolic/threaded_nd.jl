@@ -1,5 +1,5 @@
 # Threaded nested dissection on the host: METIS_NodeND (the translation in metis_port.jl) with the two halves
-# of every block of at least ND_SPAWN_MIN vertices ordered concurrently. Each task draws from its own random
+# of a block of at least ND_SPAWN_MIN vertices ordered concurrently, at most `ntasks` blocks at a time. Each task draws from its own random
 # stream, so the ordering is of METIS quality but not bitwise that of libmetis.
 module ThreadedND
 
@@ -13,18 +13,19 @@ const ND_SPAWN_MIN = Ref(2_000)
 _copy_ctrl(c::MP.CtrlT) = MP.CtrlT(c.ctype, c.rtype, c.iptype, c.nseps, c.niter, c.ufactor, c.compress, c.ccorder,
                                    c.pfactor, c.no2hop, c.seed, c.CoarsenTo, c.maxvwgt, c.ubfactors, copy(c.pijbm))
 
-function _spawn(ctrl::MP.CtrlT, g::MP.GraphT, order::Vector{Int}, lv::Int)
+function _spawn(ctrl::MP.CtrlT, g::MP.GraphT, order::Vector{Int}, lv::Int, ntasks::Int)
     c = _copy_ctrl(ctrl)
     return Threads.@spawn begin
         Random.seed!(Random.TaskLocalRNG(), UInt32(hash((g.nvtxs, lv)) % UInt32))
-        dissect!(c, g, order, lv)
+        dissect!(c, g, order, lv, ntasks)
     end
 end
 
-# MlevelNestedDissection! with the halves of every large enough block on their own tasks; the halves write
+# MlevelNestedDissection! with the halves of a large enough block on their own tasks, the spawned half taking
+# half of the `ntasks` budget; a block with a budget of 1 is ordered on its task alone. The halves write
 # disjoint ranges of `order`, and `graph`'s arrays go back to the buffer pool
-function dissect!(ctrl::MP.CtrlT, graph::MP.GraphT, order::Vector{Int}, lastvtx::Int)
-    if graph.nvtxs < ND_SPAWN_MIN[]
+function dissect!(ctrl::MP.CtrlT, graph::MP.GraphT, order::Vector{Int}, lastvtx::Int, ntasks::Int)
+    if ntasks <= 1 || graph.nvtxs < ND_SPAWN_MIN[]
         MP.MlevelNestedDissection!(ctrl, graph, order, lastvtx; release = true)
         return nothing
     end
@@ -37,14 +38,15 @@ function dissect!(ctrl::MP.CtrlT, graph::MP.GraphT, order::Vector{Int}, lastvtx:
     lgraph, rgraph = MP.SplitGraphOrder(ctrl, graph)
     MP.release_graph!(graph)
     ltask = nothing
+    lt = ntasks ÷ 2
     if lgraph.nvtxs > MP.MMDSWITCH && lgraph.nedges > 0
-        ltask = _spawn(ctrl, lgraph, order, lastvtx - rgraph.nvtxs)
+        ltask = _spawn(ctrl, lgraph, order, lastvtx - rgraph.nvtxs, lt)
     else
         MP.MMDOrder!(ctrl, lgraph, order, lastvtx - rgraph.nvtxs)
         MP.release_graph!(lgraph)
     end
     if rgraph.nvtxs > MP.MMDSWITCH && rgraph.nedges > 0
-        dissect!(ctrl, rgraph, order, lastvtx)
+        dissect!(ctrl, rgraph, order, lastvtx, ntasks - lt)
     else
         MP.MMDOrder!(ctrl, rgraph, order, lastvtx)
         MP.release_graph!(rgraph)
@@ -111,14 +113,14 @@ function _count_distinct(h::Vector{UInt64})
 end
 
 """
-    nodend(A; vwgt = nothing, nseps = -1, ufactor = -1, seed = -1) -> (perm, iperm)
+    nodend(A; ntasks = Threads.nthreads(), vwgt = nothing, nseps = -1, ufactor = -1, seed = -1) -> (perm, iperm)
 
 Nested dissection of the symmetric pattern of `A` (diagonal ignored), 1-based, as `METIS_NodeND` with the
 OMETIS defaults and the given vertex weights, number of separators per split and imbalance; the halves of
-large blocks are ordered on separate threads.
+large blocks are ordered on separate tasks, at most `ntasks` blocks at a time.
 """
-function nodend(A; vwgt::Union{Nothing, AbstractVector{<:Integer}} = nothing, nseps::Integer = -1,
-                ufactor::Integer = -1, seed::Integer = -1)
+function nodend(A; ntasks::Integer = Threads.nthreads(), vwgt::Union{Nothing, AbstractVector{<:Integer}} = nothing,
+                nseps::Integer = -1, ufactor::Integer = -1, seed::Integer = -1)
     MP.init_libmetis!()
     n = size(A, 1)
     n == 0 && return Int[], Int[]
@@ -148,7 +150,7 @@ function nodend(A; vwgt::Union{Nothing, AbstractVector{<:Integer}} = nothing, ns
     graph === nothing && (graph = MP.SetupGraph(n, xadj, adjncy, vw))
     iperm = Vector{Int}(undef, n)
     perm = Vector{Int}(undef, n)
-    dissect!(ctrl, graph, iperm, graph.nvtxs)
+    dissect!(ctrl, graph, iperm, graph.nvtxs, max(1, Int(ntasks)))
     if ctrl.compress
         for i in 0:(nnvtxs - 1)
             perm[iperm[i + 1] + 1] = i

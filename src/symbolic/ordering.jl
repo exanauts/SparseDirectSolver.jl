@@ -189,11 +189,11 @@ function _validate_user_perm(v::AbstractVector{<:Integer}, n::Integer)
     throw(InvalidValueError("user_perm is not a permutation of 1:$n or 0:$(n - 1)"))
 end
 
-# nested dissection of `P` by the threaded translation of METIS_NodeND (`"nd_threaded" = 1`), with the
-# `nd_nseps`, `nd_ubfactor` and `nd_seed` of `opts`
+# nested dissection of `P` by the threaded translation of METIS_NodeND (`"nd_threaded" = k`: at most k blocks
+# at a time), with the `nd_nseps`, `nd_ubfactor` and `nd_seed` of `opts`
 function _threaded_nd_perm(P::SymmetricPattern, opts::Options)
     P.n == 0 && return Int[]
-    perm, _ = ThreadedND.nodend(SparseMatrixCSC(P); nseps = opts.nd_nseps, ufactor = opts.nd_ubfactor,
+    perm, _ = ThreadedND.nodend(SparseMatrixCSC(P); ntasks = opts.nd_threaded, nseps = opts.nd_nseps, ufactor = opts.nd_ubfactor,
                                 seed = opts.nd_seed)
     return perm
 end
@@ -208,7 +208,7 @@ function _ordering_perm(P::SymmetricPattern, alg::Symbol, opts::Options)
     alg === :natural && return collect(1:P.n)
     alg === :amd && return _cliquetrees_perm(P, CliqueTrees.AMD())
     alg === :mmd && return _cliquetrees_perm(P, CliqueTrees.MMD())
-    alg === :nd && return opts.nd_threaded == 1 && Threads.nthreads() > 1 ? _threaded_nd_perm(P, opts) :
+    alg === :nd && return opts.nd_threaded >= 1 ? _threaded_nd_perm(P, opts) :
                            _cliquetrees_perm(P, _nd_algorithm(opts))
     throw(InvalidValueError("unknown ordering algorithm $(repr(alg)); expected :natural, :amd, :mmd, :nd or :auto"))
 end

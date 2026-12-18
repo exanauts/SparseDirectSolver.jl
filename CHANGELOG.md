@@ -9,10 +9,10 @@ whose Report blocks hold the details and the measurements.
 
 ### Added
 
-- `"nd_threaded"` (and `SDSTuning(nd_threaded = 1)`): with `1`, nested dissection runs on a Julia
-  translation of `METIS_NodeND` (`ThreadedND.nodend`) that orders the two halves of every large
-  block on separate threads, when Julia runs with more than one thread. The ordering is of METIS
-  quality but not identical to libmetis'. The default `0` calls libmetis.
+- `"nd_threaded"` (and `SDSTuning(nd_threaded = k)`): with `k ≥ 1`, nested dissection runs on a
+  Julia translation of `METIS_NodeND` (`ThreadedND.nodend`) that orders the two halves of large
+  blocks on separate tasks, at most `k` blocks at a time. The ordering is of METIS quality but not
+  identical to libmetis'. The default `0` calls libmetis.
 
 ## [0.4.1] - 2026-11-17
 

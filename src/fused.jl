@@ -46,7 +46,7 @@ Base.@kwdef struct SDSTuning
     # at ~2x the reordering time -- opt in through `sds_tuning` when factor time dominates.
     nd_nseps::Int = 1
     nd_seed::Int = 3
-    nd_threaded::Int = 0                      # 1: the threaded nested dissection ("nd_threaded")
+    nd_threaded::Int = 0                      # k ≥ 1: the threaded nested dissection, k blocks at a time ("nd_threaded")
     # T34 knobs
     solve_workgroup::Int = 64                 # fused-solve (fwd2/bwd2) workgroup size: 32..256, multiple of 32
     wide_host_min::Int = typemax(Int)         # :merged Cholesky: fronts wider than this on the host vendor path
