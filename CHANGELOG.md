@@ -5,6 +5,15 @@ All notable changes to SparseDirectSolver.jl are listed here. The format follows
 [Semantic Versioning](https://semver.org/). Task ids (`TNN`) refer to `TASKS.md`,
 whose Report blocks hold the details and the measurements.
 
+## [Unreleased]
+
+### Added
+
+- `"nd_threaded"` (and `SDSTuning(nd_threaded = 1)`): with `1`, nested dissection runs on a Julia
+  translation of `METIS_NodeND` (`ThreadedND.nodend`) that orders the two halves of every large
+  block on separate threads, when Julia runs with more than one thread. The ordering is of METIS
+  quality but not identical to libmetis'. The default `0` calls libmetis.
+
 ## [0.4.1] - 2026-11-17
 
 ### Added

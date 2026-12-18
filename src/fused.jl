@@ -46,6 +46,7 @@ Base.@kwdef struct SDSTuning
     # at ~2x the reordering time -- opt in through `sds_tuning` when factor time dominates.
     nd_nseps::Int = 1
     nd_seed::Int = 3
+    nd_threaded::Int = 0                      # 1: the threaded nested dissection ("nd_threaded")
     # T34 knobs
     solve_workgroup::Int = 64                 # fused-solve (fwd2/bwd2) workgroup size: 32..256, multiple of 32
     wide_host_min::Int = typemax(Int)         # :merged Cholesky: fronts wider than this on the host vendor path
@@ -2780,7 +2781,7 @@ end
 # the parameters it sets through `setparam!`. `KKTSolver` saves and restores the same names for its fallback
 # to the stock pipeline (`_tuned_options` in src/kkt.jl), so a new knob is added here only
 const TUNED_OPTION_FIELDS = (:amalgamation, :regime_c_width, :regime_c_rows, :subtree_parallelism, :subtree_budgets)
-const TUNED_PARAMETERS = (:nd_nseps, :nd_seed)
+const TUNED_PARAMETERS = (:nd_nseps, :nd_seed, :nd_threaded)
 
 # the knobs of an `SDSTuning` that live in the options of a DirectSolver, and the
 # native nested dissection with the tuning's METIS knobs (a `user_perm` set later wins)
@@ -2799,7 +2800,7 @@ end
 
 # the parameters `setparam!` accepts on a FusedSolver (read by the next analysis; deterministic_mode and
 # ir_n_steps by the next solve)
-const FUSED_SETTABLE = ("user_perm", "reordering_alg", "nd_nseps", "nd_seed", "pivot_epsilon", "pivot_sign",
+const FUSED_SETTABLE = ("user_perm", "reordering_alg", "nd_nseps", "nd_seed", "nd_threaded", "pivot_epsilon", "pivot_sign",
                         "pivot_type", "pivot_threshold", "matching_alg", "deterministic_mode", "ir_n_steps")
 
 # the analysis data parameters `getparam` forwards to the inner DirectSolver
@@ -2845,7 +2846,7 @@ replaced). The fused solve applies the pivot order of the factor. `tuning` is an
 resolved by [`resolve_tuning`](@ref SparseDirectSolver.Fused.resolve_tuning);
 the constructor applies it to the inner `DirectSolver` (amalgamation, regime-C
 width and rows, subtree parallelism and budgets, `reordering_alg = "algo4"`,
-`nd_nseps`, `nd_seed`). The inner solver is the field `inner`.
+`nd_nseps`, `nd_seed`, `nd_threaded`). The inner solver is the field `inner`.
 
 Phases (`execute!(phase, F, X, B; asynchronous = true)`):
 
@@ -2881,7 +2882,7 @@ Phases (`execute!(phase, F, X, B; asynchronous = true)`):
   after it.
 
 `setparam!` accepts `"user_perm"`, `"reordering_alg"`, `"nd_nseps"`,
-`"nd_seed"`, `"pivot_epsilon"` (the pivot epsilon of both modes, default
+`"nd_seed"`, `"nd_threaded"`, `"pivot_epsilon"` (the pivot epsilon of both modes, default
 `1e-13` for `Float64` and `1e-5` for `Float32`; `0` replaces no `"S"` pivot),
 and for `"S"` `"pivot_sign"` (the sign a replaced pivot takes, per row of the
 matrix), `"pivot_type"` (`'N'`, the default, or `'D'`), `"pivot_threshold"`
