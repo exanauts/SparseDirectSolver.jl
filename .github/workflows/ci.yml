@@ -12,7 +12,7 @@ on:
         required: true
         default: 'variants'
         type: choice
-        options: ['variants', 'solve', 'solveprobe', 'solvecap', 'fence', 'fenceab', 'nosync', 'rmw']
+        options: ['variants', 'solve', 'solveprobe', 'solvecap', 'fence', 'fenceab', 'nosync', 'rmw', 'tnd']
 
 jobs:
   intel-bench:
@@ -121,6 +121,18 @@ jobs:
             done
           done
           exit $rc
+      - name: libmetis vs threaded nested dissection (nd_threaded), MadNLP carp/nosync
+        if: inputs.job == 'tnd'
+        shell: bash
+        run: |
+          git clone -q https://github.com/madsuite-org/MadNLP.jl bench/carp/madnlp-nosync
+          git -C bench/carp/madnlp-nosync checkout -q carp/nosync
+          mkdir -p bench/carp-ns
+          cp bench/carp/acopf.jl bench/carp/MadCoreKA.jl bench/carp/tnd.jl bench/carp-ns/
+          sed -e 's|path = "madnlp/|path = "../carp/madnlp-nosync/|' bench/carp/Project.toml > bench/carp-ns/Project.toml
+          julia --project=bench/carp-ns -e 'using Pkg; Pkg.instantiate()'
+          nproc
+          GPU=intel julia -t auto --project=bench/carp-ns bench/carp-ns/tnd.jl 2>&1 | tee bench/carp/results.log; exit ${PIPESTATUS[0]}
       - uses: actions/upload-artifact@v4
         if: always()
         with:
@@ -131,3 +143,4 @@ jobs:
             bench/carp/solve.csv
             bench/carp/solveprobe.txt
             bench/carp/fenceab.csv
+            bench/carp-ns/tnd.csv
