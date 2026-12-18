@@ -14,10 +14,9 @@ whose Report blocks hold the details and the measurements.
   every poll.
 - A `KKTSolver` refactorization on the fused pipeline waits for the device only
   through its `info` read.
-- The fused pipeline's default tuning on AMD CDNA data-center GPUs (gfx90a, gfx94x,
-  reported by the new `device_arch(backend)`): 16K subtree budgets and fused-solve
-  workgroup 256, with merged wides, workgroup 256 and spin cap 16. Other AMD GPUs keep
-  the previous profile.
+- The fused pipeline's default tuning on AMD gfx94x (MI300 series, reported by the new
+  `device_arch(backend)`): 16K subtree budgets and fused-solve workgroup 256, with merged
+  wides, workgroup 256 and spin cap 16. Other AMD GPUs keep the previous profile.
 
 ### Added
 

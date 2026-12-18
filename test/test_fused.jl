@@ -136,20 +136,20 @@ fused_indefinite_generators(::Type{T}) where {T} = (
     ("kkt_matrix 300+150, indefinite H", () -> kkt_matrix(T, 300, 150, 1.0; hessian = :indefinite)),
 )
 
-# the per-architecture defaults key on device_arch: a backend reporting a CDNA data-center architecture gets the
-# gfx90a/gfx94x profile, any other the AMD profile
+# the per-architecture defaults key on device_arch: a backend reporting gfx94x gets its profile, any other the
+# AMD profile
 struct ArchBackend <: KernelAbstractions.Backend
     arch::String
 end
 SDS.device_arch(b::ArchBackend) = b.arch
 RUN_SHARED && @testset "default_tuning by device_arch" begin
-    for arch in ("gfx90a:sramecc+:xnack-", "gfx942:sramecc+:xnack-")
+    for arch in ("gfx942:sramecc+:xnack-", "gfx940")
         t = SDS.Fused.default_tuning(ArchBackend(arch))
         @test t.subtree_budgets == [16384]
         @test t.solve_workgroup == 256
         @test t.workgroup == 256
     end
-    for arch in ("gfx906", "")
+    for arch in ("gfx90a:sramecc+:xnack-", "gfx906", "")
         t = SDS.Fused.default_tuning(ArchBackend(arch))
         @test t.subtree_budgets == [8192]
         @test t.solve_workgroup == SDSTuning().solve_workgroup

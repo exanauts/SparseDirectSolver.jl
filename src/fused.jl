@@ -60,9 +60,10 @@ The measured per-architecture defaults — the single place they live.
 workgroup 128 (T34, measured on an H200; sm_70/80 not re-measured).
 1536-thread parts (sm_86/89, Blackwell workstation): merged wides, 8K budgets,
 solve workgroup 64 (T34 did not measure them).
-AMD CDNA data-center parts (gfx90a, gfx94x, from `SparseDirectSolver.device_arch`): merged, 16K budgets, workgroup 256, spin cap
-16, fused-solve workgroup 256 (measured on an MI300X, and better than the
-profile below on an MI210; on a Radeon VII and an RTX 3080 it is slower).
+AMD gfx94x (MI300 series, from `SparseDirectSolver.device_arch`): merged, 16K budgets, workgroup 256, spin cap
+16, fused-solve workgroup 256 (measured on an MI300X; on an MI210 with the agent-scope
+fence of #209 it is no better than the profile below, and on a Radeon VII and an
+RTX 3080 it is slower).
 AMD otherwise (gfx906-measured): merged, 8K, workgroup 256, spin cap 16. A
 backend without a CUDA resident-thread count (`max_threads_per_multiprocessor`
 returns 0: AMDGPU, oneAPI, Metal, the CPU backend, anything but CUDA) gets this
@@ -76,7 +77,7 @@ function default_tuning(backend)
                                 SDSTuning(; wides = :host, solve_workgroup = 128)
     end
     arch = SDS.device_arch(backend)
-    if startswith(arch, "gfx90a") || startswith(arch, "gfx94")
+    if startswith(arch, "gfx94")
         return SDSTuning(; wides = :merged, subtree_budgets = [16384], workgroup = 256, spin_cap = 16,
                          solve_workgroup = 256)
     end
