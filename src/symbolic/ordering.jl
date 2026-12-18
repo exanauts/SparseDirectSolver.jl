@@ -209,13 +209,17 @@ end
 # at a time), with the `nd_nseps`, `nd_ubfactor` and `nd_seed` of `opts`
 function _threaded_nd_perm(P::SymmetricPattern, opts::Options)
     P.n == 0 && return Int[]
-    # BENCH ONLY: SDS_ND_NOGC=1 pauses the garbage collector during the ordering (Intel crash investigation)
+    # BENCH ONLY (Intel crash investigation): SDS_ND_NOGC=1 pauses the garbage collector during the ordering,
+    # SDS_ND_NOFIN=1 only its finalizers
     nogc = get(ENV, "SDS_ND_NOGC", "0") == "1"
+    nofin = get(ENV, "SDS_ND_NOFIN", "0") == "1"
     nogc && GC.enable(false)
+    nofin && GC.enable_finalizers(false)
     perm, _ = try
         ThreadedND.nodend(SparseMatrixCSC(P); ntasks = opts.nd_threaded, nseps = opts.nd_nseps, ufactor = opts.nd_ubfactor,
                           seed = opts.nd_seed)
     finally
+        nofin && GC.enable_finalizers(true)
         nogc && GC.enable(true)
     end
     return perm

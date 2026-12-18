@@ -159,7 +159,7 @@ jobs:
           sed -e 's|path = "madnlp/|path = "../carp/madnlp-nosync/|' bench/carp/Project.toml > bench/carp-ns/Project.toml
           julia --project=bench/carp-ns -e 'using Pkg; Pkg.instantiate()'
           nproc
-          SDS_ND_NOGC=1 GPU=intel KS=8,0,16 julia -t 16 --project=bench/carp-ns bench/carp-ns/tnd.jl 2>&1 | tee bench/carp/results.log; exit ${PIPESTATUS[0]}
+          SDS_ND_NOFIN=1 GPU=intel KS=8,0,16 julia -t 16 --project=bench/carp-ns bench/carp-ns/tnd.jl 2>&1 | tee bench/carp/results.log; exit ${PIPESTATUS[0]}
       - name: threaded nested dissection stress, without and with oneAPI loaded
         if: inputs.job == 'tndcpu'
         shell: bash
