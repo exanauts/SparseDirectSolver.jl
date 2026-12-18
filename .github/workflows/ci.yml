@@ -88,7 +88,11 @@ jobs:
           git -C bench/carp/madnlp-nosync log --oneline -1
           mkdir -p bench/carp-ns
           cp bench/carp/acopf.jl bench/carp/MadCoreKA.jl bench/carp/hop.jl bench/carp/run.jl bench/carp/syncbench.jl bench/carp-ns/
-          sed -e 's|path = "madnlp/|path = "../carp/madnlp-nosync/|' -e 's|path = "../.."|path = "../.."|' bench/carp/Project.toml > bench/carp-ns/Project.toml
+          git clone -q https://github.com/madsuite-org/ExaModels.jl bench/carp/examodels
+          git -C bench/carp/examodels checkout -q origin/obj-inplace
+          git -C bench/carp/examodels log --oneline -1
+          sed -e 's|path = "madnlp/|path = "../carp/madnlp-nosync/|' -e 's|^\[sources\]|[sources]\nExaModels = {path = "../carp/examodels"}|' bench/carp/Project.toml > bench/carp-ns/Project.toml
+          cat bench/carp-ns/Project.toml
           julia --project=bench/carp-ns -e 'using Pkg; Pkg.instantiate(); Pkg.status()'
           rc=0
           for round in 1 2; do
