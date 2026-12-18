@@ -12,11 +12,11 @@ on:
         required: true
         default: 'variants'
         type: choice
-        options: ['variants', 'solve', 'solveprobe', 'solvecap', 'fence', 'fenceab', 'nosync', 'rmw', 'tnd', 'tndcpu', 'tndcore', 'tndamd']
+        options: ['variants', 'solve', 'solveprobe', 'solvecap', 'fence', 'fenceab', 'nosync', 'rmw', 'tnd', 'tndcpu', 'tndcore', 'tndamd', 'gen']
 
 jobs:
   amd-tnd:
-    if: inputs.job == 'tndamd'
+    if: inputs.job == 'tndamd' || inputs.job == 'gen'
     runs-on: [self-hosted, linux, X64, gpu, amdgpu]
     timeout-minutes: 240
     steps:
@@ -33,6 +33,10 @@ jobs:
           git -C bench/carp/madnlp-nosync checkout -q carp/nosync
           cp bench/carp/acopf.jl bench/carp/tnd.jl bench/carp-amd/
           julia --project=bench/carp-amd -e 'using Pkg; Pkg.instantiate()'
+          cp bench/carp/gen.jl bench/carp-amd/
+          if [ "${{ inputs.job }}" = gen ]; then
+            GPU=amd julia -t 16 --project=bench/carp-amd bench/carp-amd/gen.jl 2>&1 | tee bench/carp-amd/results.log; exit ${PIPESTATUS[0]}
+          fi
           GPU=amd KS=0,8,16 julia -t 16 --project=bench/carp-amd bench/carp-amd/tnd.jl 2>&1 | tee bench/carp-amd/results.log; exit ${PIPESTATUS[0]}
       - uses: actions/upload-artifact@v4
         if: always()
@@ -41,6 +45,7 @@ jobs:
           path: |
             bench/carp-amd/results.log
             bench/carp-amd/tnd.csv
+            bench/carp-amd/gen.csv
   intel-bench:
     if: inputs.job != 'tndamd'
     runs-on: [self-hosted, linux, X64, gpu, oneapi]
@@ -193,6 +198,17 @@ jobs:
             gdb -batch -ex "info threads" -ex "thread apply all bt 12" "$(which julia)" "$core" 2>&1 | grep -vE "^\[New LWP|^$" | head -300
           fi
           exit 0
+      - name: default vs MI300X tuning (libmetis), MadNLP carp/nosync
+        if: inputs.job == 'gen'
+        shell: bash
+        run: |
+          git clone -q https://github.com/madsuite-org/MadNLP.jl bench/carp/madnlp-nosync
+          git -C bench/carp/madnlp-nosync checkout -q carp/nosync
+          mkdir -p bench/carp-ns
+          cp bench/carp/acopf.jl bench/carp/MadCoreKA.jl bench/carp/gen.jl bench/carp-ns/
+          sed -e 's|path = "madnlp/|path = "../carp/madnlp-nosync/|' bench/carp/Project.toml > bench/carp-ns/Project.toml
+          julia --project=bench/carp-ns -e 'using Pkg; Pkg.instantiate()'
+          GPU=intel julia -t 16 --project=bench/carp-ns bench/carp-ns/gen.jl 2>&1 | tee bench/carp/results.log; exit ${PIPESTATUS[0]}
       - uses: actions/upload-artifact@v4
         if: always()
         with:
@@ -204,3 +220,4 @@ jobs:
             bench/carp/solveprobe.txt
             bench/carp/fenceab.csv
             bench/carp-ns/tnd.csv
+            bench/carp-ns/gen.csv
