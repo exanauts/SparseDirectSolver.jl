@@ -29,13 +29,19 @@ end
 kkt_set_values!(nzval, A2::SparseMatrixCSC{T}) where {T} = copyto!(nzval, SparseMatrixCSC{T, Int32}(tril(A2)).nzval)
 
 # the relative residuals of the in-place solve!(K, xb) and of the two-vector solve!(K, x, b) on random right-hand
-# sides against the full matrix A, and whether the two-vector solve left b alone
+# sides against the full matrix A, and whether the two-vector solve left b alone; r1 also covers an in-place
+# solve with synchronous = false, read after a synchronization of the backend
 function kkt_solves(backend, K, A::SparseMatrixCSC{T}) where {T}
     n = size(A, 1)
     b1 = rand(T, n)
     xb = to_device(backend, b1)
     same = solve!(K, xb) === xb
     r1 = relres(A, to_host(xb), b1)
+    b3 = rand(T, n)
+    xb3 = to_device(backend, b3)
+    same &= solve!(K, xb3; synchronous = false) === xb3
+    KernelAbstractions.synchronize(KernelAbstractions.get_backend(xb3))
+    r1 = max(r1, relres(A, to_host(xb3), b3))
     b2 = rand(T, n)
     b = to_device(backend, b2)
     x = to_device(backend, zeros(T, n))
