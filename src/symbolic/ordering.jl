@@ -209,8 +209,15 @@ end
 # at a time), with the `nd_nseps`, `nd_ubfactor` and `nd_seed` of `opts`
 function _threaded_nd_perm(P::SymmetricPattern, opts::Options)
     P.n == 0 && return Int[]
-    perm, _ = ThreadedND.nodend(SparseMatrixCSC(P); ntasks = opts.nd_threaded, nseps = opts.nd_nseps, ufactor = opts.nd_ubfactor,
-                                seed = opts.nd_seed)
+    # BENCH ONLY: SDS_ND_NOGC=1 pauses the garbage collector during the ordering (Intel crash investigation)
+    nogc = get(ENV, "SDS_ND_NOGC", "0") == "1"
+    nogc && GC.enable(false)
+    perm, _ = try
+        ThreadedND.nodend(SparseMatrixCSC(P); ntasks = opts.nd_threaded, nseps = opts.nd_nseps, ufactor = opts.nd_ubfactor,
+                          seed = opts.nd_seed)
+    finally
+        nogc && GC.enable(true)
+    end
     return perm
 end
 
