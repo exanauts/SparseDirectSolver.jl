@@ -12,10 +12,37 @@ on:
         required: true
         default: 'variants'
         type: choice
-        options: ['variants', 'solve', 'solveprobe', 'solvecap', 'fence', 'fenceab', 'nosync', 'rmw', 'tnd', 'tndcpu', 'tndcore']
+        options: ['variants', 'solve', 'solveprobe', 'solvecap', 'fence', 'fenceab', 'nosync', 'rmw', 'tnd', 'tndcpu', 'tndcore', 'tndamd']
 
 jobs:
+  amd-tnd:
+    if: inputs.job == 'tndamd'
+    runs-on: [self-hosted, linux, X64, gpu, amdgpu]
+    timeout-minutes: 240
+    steps:
+      - uses: actions/checkout@v4
+      - uses: julia-actions/setup-julia@latest
+        with:
+          version: '1.13'
+      - name: Machine
+        run: nproc && free -g && (rocminfo | grep -E "Marketing Name|gfx" | sort -u || true)
+      - name: libmetis vs threaded nested dissection (nd_threaded 0, 8, 16), MadNLP carp/nosync
+        shell: bash
+        run: |
+          git clone -q https://github.com/madsuite-org/MadNLP.jl bench/carp/madnlp-nosync
+          git -C bench/carp/madnlp-nosync checkout -q carp/nosync
+          cp bench/carp/acopf.jl bench/carp/tnd.jl bench/carp-amd/
+          julia --project=bench/carp-amd -e 'using Pkg; Pkg.instantiate()'
+          GPU=amd KS=0,8,16 julia -t 16 --project=bench/carp-amd bench/carp-amd/tnd.jl 2>&1 | tee bench/carp-amd/results.log; exit ${PIPESTATUS[0]}
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: carp-amd-tnd
+          path: |
+            bench/carp-amd/results.log
+            bench/carp-amd/tnd.csv
   intel-bench:
+    if: inputs.job != 'tndamd'
     runs-on: [self-hosted, linux, X64, gpu, oneapi]
     timeout-minutes: 300
     steps:
@@ -132,7 +159,7 @@ jobs:
           sed -e 's|path = "madnlp/|path = "../carp/madnlp-nosync/|' bench/carp/Project.toml > bench/carp-ns/Project.toml
           julia --project=bench/carp-ns -e 'using Pkg; Pkg.instantiate()'
           nproc
-          GPU=intel julia -t auto --project=bench/carp-ns bench/carp-ns/tnd.jl 2>&1 | tee bench/carp/results.log; exit ${PIPESTATUS[0]}
+          GPU=intel KS=0,8,16 julia -t 16 --project=bench/carp-ns bench/carp-ns/tnd.jl 2>&1 | tee bench/carp/results.log; exit ${PIPESTATUS[0]}
       - name: threaded nested dissection stress, without and with oneAPI loaded
         if: inputs.job == 'tndcpu'
         shell: bash

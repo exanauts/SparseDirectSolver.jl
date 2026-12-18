@@ -9,7 +9,7 @@
 # Each run builds the model again; the first run of a session includes compilation.
 const GPU = get(ENV, "GPU", "amd")
 if GPU == "amd"
-    using AMDGPU, rocMadNLP; const BACKEND = ROCBackend(); const DV = ROCVector
+    using AMDGPU, RocMadNLP; const BACKEND = ROCBackend(); const DV = ROCVector
 else
     using oneAPI, OneMadNLP; const BACKEND = oneAPIBackend(); const DV = oneVector
 end
