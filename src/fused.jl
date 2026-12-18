@@ -550,7 +550,9 @@ end
         if li == 1
             tgt = nchild[v]
             pause = Int32(4)
-            while (Atomix.@atomic arrived[v] += Int32(0)) < tgt
+            npoll = Int32(0)
+            while _poll(arrived, v, npoll) < tgt
+                npoll += Int32(1)
                 z = Int32(0)
                 for _ in 1:pause
                     z += Int32(1)
@@ -628,7 +630,9 @@ end
             pv = Int(snparent[root])
             if pv > 0
                 pause = Int32(4)
-                while (Atomix.@atomic done[pv] += Int32(0)) == Int32(0)
+                npoll = Int32(0)
+                while _poll(done, pv, npoll) == Int32(0)
+                    npoll += Int32(1)
                     z = Int32(0)
                     for _ in 1:pause
                         z += Int32(1)
@@ -679,7 +683,9 @@ end
             pv = Int(snparent[v])
             if pv > 0
                 pause = Int32(4)
-                while (Atomix.@atomic done[pv] += Int32(0)) == Int32(0)
+                npoll = Int32(0)
+                while _poll(done, pv, npoll) == Int32(0)
+                    npoll += Int32(1)
                     z = Int32(0)
                     for _ in 1:pause
                         z += Int32(1)
@@ -1525,10 +1531,20 @@ const ROLE_WSIG = Int8(9)
     return nothing
 end
 
+# one poll of a dependency cell: a relaxed load, and every SPIN_RMW-th poll an atomic add of zero.
+# The relaxed load is the cheap poll (a third of the hand-off latency of the add on Intel GPUs), but
+# it may keep returning a stale cached value; the add reads the value at the device's coherence
+# point, so a spin cannot wait on a stale line for longer than SPIN_RMW polls.
+const SPIN_RMW = Int32(64)
+@inline _poll(arr, idx, npoll) = (npoll % SPIN_RMW == SPIN_RMW - Int32(1)) ?
+    (Atomix.@atomic arr[idx] += zero(eltype(arr))) : (Atomix.@atomic :monotonic arr[idx])
+
 # spin with backoff on an Int32 cell until it equals `target`; thread 1 only
 @inline function _spin_until_eq!(arr, idx, target, scratch, scap)
     pause = min(Int32(4), scap)
-    while (Atomix.@atomic arr[idx] += Int32(0)) != target
+    npoll = Int32(0)
+    while _poll(arr, idx, npoll) != target
+        npoll += Int32(1)
         z = Int32(0)                    # integer backoff: no Float64 in kernels (Metal)
         for _ in 1:pause
             z += Int32(1)
