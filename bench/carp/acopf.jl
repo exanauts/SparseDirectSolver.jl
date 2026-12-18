@@ -15,8 +15,10 @@ else
 end
 using ExaModels, MadNLPCore, SparseDirectSolver, ExaPowerIO, LinearAlgebra, Printf
 import MadCore
-include(joinpath(@__DIR__, "MadCoreKA.jl")); using .MadCoreKA
-GPU == "amd" || MadCoreKA.install_tuple_sorts!(DV)   # oneAPI.jl has no sort! of tuple vectors
+if GPU == "intel"                                   # oneAPI.jl has no sort! of tuple vectors
+    include(joinpath(@__DIR__, "MadCoreKA.jl")); using .MadCoreKA
+    MadCoreKA.install_tuple_sorts!(DV)
+end
 
 _tconv(::Type{T}, x::AbstractFloat) where {T} = T(x)
 _tconv(::Type{T}, x::Integer) where {T} = x
