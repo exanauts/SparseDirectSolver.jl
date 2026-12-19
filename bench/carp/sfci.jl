@@ -22,7 +22,7 @@ if GPU == "intel"            # no occupancy query on oneAPI: K workgroups per Xe
 else
     FF.SF_RES_WGS[] = -1     # the HIP occupancy query
 end
-function one(tag, mode, rep)
+function sfrun(tag, mode, rep)
     FF.SPIN_FREE[] = mode == "hybrid"
     t = @elapsed (r = madnlp(acopf(data, Float64; backend = BACKEND); preset = MadNLPCore.CondensedPreset,
                              linear_solver = MadCore.SDSSolver, tol = 1e-8, sds_fused = true,
@@ -33,11 +33,11 @@ function one(tag, mode, rep)
     rep > 0 && (open(io -> println(io, line), OUT, "a"); println(line); flush(stdout))
 end
 function pass(tag)
-    for mode in ("spin", "hybrid"); one(tag, mode, 0); end
-    for rep in 1:parse(Int, get(ENV, "REPS", "2")), mode in ("spin", "hybrid"); one(tag, mode, rep); end
+    for mode in ("spin", "hybrid"); sfrun(tag, mode, 0); end
+    for rep in 1:parse(Int, get(ENV, "REPS", "2")), mode in ("spin", "hybrid"); sfrun(tag, mode, rep); end
     FF.SF_TIMING[] = true
     for mode in ("spin", "hybrid")
-        one(tag, mode, 0)
+        sfrun(tag, mode, 0)
         t = FF.SF_TIMES
         open(io -> println(io, tag, " ", mode, ": ", length(t), " launches, sum ", round(sum(t); digits = 3), " ms: ",
                            join([@sprintf("%.3f", x) for x in t], " ")), LOUT, "a")
