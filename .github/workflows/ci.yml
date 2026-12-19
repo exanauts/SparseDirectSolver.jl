@@ -16,9 +16,14 @@ on:
         description: 'Intel: resident workgroups per Xe core of the hybrid'
         required: false
         default: '1'
+      gpus:
+        description: 'which runners: both, intel or amd'
+        required: false
+        default: 'both'
 
 jobs:
   amd:
+    if: inputs.gpus != 'intel'
     runs-on: [self-hosted, linux, X64, gpu, amdgpu]
     timeout-minutes: 240
     steps:
@@ -45,6 +50,7 @@ jobs:
             bench/carp-amd/sf.csv
             bench/carp-amd/sf_launch.txt
   intel:
+    if: inputs.gpus != 'amd'
     runs-on: [self-hosted, linux, X64, gpu, oneapi]
     timeout-minutes: 240
     steps:
