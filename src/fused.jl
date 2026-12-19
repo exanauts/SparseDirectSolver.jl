@@ -2887,6 +2887,18 @@ const SF_MINPROG = Ref(0.02)
 _resident_wgs(backend, obj, wg, args...) = 0
 const SF_RES_FRACTION = Ref(1.0)       # bench: the share of the resident capacity the hybrid launches
 const SF_SPLIT_WIDE = Ref(false)
+# bench only: per-phase device times of each refactorization (synchronize at each phase boundary)
+const PH_TIMING = Ref(false)
+const PH_TIMES = Dict{String, Vector{Float64}}()
+const _ph_t0 = Ref(UInt64(0))
+function _ph_mark!(backend, name)
+    PH_TIMING[] || return nothing
+    KA.synchronize(backend)
+    t = time_ns()
+    push!(get!(PH_TIMES, name, Float64[]), (t - _ph_t0[]) / 1e6)
+    _ph_t0[] = t
+    return nothing
+end
 const SF_TIMING = Ref(false)            # bench only: synchronize around each launch and record its time
 const SF_TIMES = Float64[]
 function _sf_timed(f, backend)
@@ -3115,6 +3127,7 @@ function refact_fused_launches!(s, nzval, fp)
     fill!(fp.wpd, Int32(0))
     copyto!(fp.wcb, fp.wcb_b)
     fp.nwcells > 0 && fill!(fp.wcell, Int32(0))
+    PH_TIMING[] && (KA.synchronize(backend); _ph_t0[] = time_ns())
     for k in eachindex(plan.sub_first)
         if fp.piv
             launch_subtrees_pivoted!(N, S, nzval, fp.ssub[k], plan.sub_local[k], backend, fp.prm, fp.psgo)
@@ -3122,6 +3135,7 @@ function refact_fused_launches!(s, nzval, fp)
             launch_subtrees_sorted!(N, S, nzval, fp.ssub[k], plan.sub_local[k], backend, fp.ldl, fp.pivot_eps, fp.psg)
         end
     end
+    _ph_mark!(backend, "subtrees")
     fill!(fp.pcb, zero(eltype(fp.pcb)))
     isempty(fp.czero) ||                               # zero + scatter A into every C-group front (panel only)
         czero_scatter_kernel!(backend, WGF)(N.factor, nzval, S.amap, S.amap_ptr, S.amap_src, fp.czero, S.front_ptr,
@@ -3133,6 +3147,7 @@ function refact_fused_launches!(s, nzval, fp)
     launchres(base, count, ng) = _sf_timed(() -> _fact_launch!(s, nzval, fp, base, count, Val(false), Val(true),
                                                                base + count, ng), backend)
     SF_TIMING[] && empty!(SF_TIMES)
+    _ph_mark!(backend, "pcb+czero")
     if _sf_active(fp)
         _spinfree_rounds!(launch, launchres, fp, fp.segments[1][1], fp.segments[1][2])
     else
@@ -3149,6 +3164,7 @@ function refact_fused_launches!(s, nzval, fp)
         end
     end
     end
+    _ph_mark!(backend, "fused")
     SDS.assemble_schur!(N, S, nzval)
     # the stats kernel ALSO reduces the per-front info into info[ns + 1], which
     # _numeric_info! reads -- LDL needs that reduction too: without it a zero/NaN
@@ -3157,6 +3173,7 @@ function refact_fused_launches!(s, nzval, fp)
     # fields are Cholesky-interpretation garbage; inertia comes from the signs of
     # d (`getparam(F, "inertia")` of a FusedSolver), never from these stats.
     SDS.cholesky_stats!(N, S)
+    _ph_mark!(backend, "stats")
     _sf_active(fp) && _sf_flag!(s, fp)
     return nothing
 end

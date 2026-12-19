@@ -11,7 +11,7 @@ on:
         required: true
         default: 'sf'
         type: choice
-        options: ['sf']
+        options: ['sf', 'phase']
       resk:
         description: 'Intel: resident workgroups per Xe core of the hybrid'
         required: false
@@ -40,6 +40,9 @@ jobs:
           git -C bench/carp/madnlp-nosync checkout -q carp/nosync
           cp bench/carp/acopf.jl bench/carp-amd/
           julia --project=bench/carp-amd -e 'using Pkg; Pkg.instantiate()'
+          if [ "${{ inputs.job }}" = phase ]; then
+            GPU=amd FENCE=agent julia -t 16 --project=bench/carp-amd bench/carp-amd/phase.jl 2>&1 | tee bench/carp-amd/results.log; exit ${PIPESTATUS[0]}
+          fi
           GPU=amd FENCE=agent julia -t 16 --project=bench/carp-amd bench/carp-amd/sfci.jl 2>&1 | tee bench/carp-amd/results.log; exit ${PIPESTATUS[0]}
       - uses: actions/upload-artifact@v4
         if: always()
@@ -49,6 +52,7 @@ jobs:
             bench/carp-amd/results.log
             bench/carp-amd/sf.csv
             bench/carp-amd/sf_launch.txt
+            bench/carp-amd/phase.csv
   intel:
     if: inputs.gpus != 'amd'
     runs-on: [self-hosted, linux, X64, gpu, oneapi]
@@ -66,6 +70,9 @@ jobs:
           git clone -q https://github.com/madsuite-org/MadNLP.jl bench/carp/madnlp-nosync
           git -C bench/carp/madnlp-nosync checkout -q carp/nosync
           julia --project=bench/carp -e 'using Pkg; Pkg.instantiate()'
+          if [ "${{ inputs.job }}" = phase ]; then
+            GPU=intel julia -t 16 --project=bench/carp bench/carp/phase.jl 2>&1 | tee bench/carp/results.log; exit ${PIPESTATUS[0]}
+          fi
           GPU=intel RESK=${{ inputs.resk }} julia -t 16 --project=bench/carp bench/carp/sfci.jl 2>&1 | tee bench/carp/results.log; exit ${PIPESTATUS[0]}
       - uses: actions/upload-artifact@v4
         if: always()
@@ -75,3 +82,4 @@ jobs:
             bench/carp/results.log
             bench/carp/sf.csv
             bench/carp/sf_launch.txt
+            bench/carp/phase.csv
