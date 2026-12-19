@@ -1564,6 +1564,32 @@ const SPIN_RMW = Int32(64)
     return nothing
 end
 
+# rdone[G]: 0 not started, 2 claimed by a workgroup, 1 done; the claim is the only way a role starts
+@inline _claim!(rdone, G) = (Atomix.@atomicreplace rdone[G] Int32(0) => Int32(2)).success
+
+# the ready queue of the spin-free factorization: sq[1] head, sq[2] tail, sq[2 + i] slot i. A push reserves a
+# slot and writes the role into it; a pop advances the head and takes the slot's role. A pop that finds its
+# slot still empty marks it abandoned (-1) instead of waiting, and the pusher, failing to write, returns the
+# role to "not started" for a later round. Nothing waits on another workgroup.
+@inline function _sf_push!(sq, rdone, c)
+    t = Int(Atomix.@atomic sq[2] += Int32(1))
+    if t > length(sq) - 2 || !(Atomix.@atomicreplace sq[2 + t] Int32(0) => Int32(c)).success
+        Atomix.@atomic rdone[c] = Int32(0)
+    end
+    return nothing
+end
+
+@inline function _sf_pop!(sq)
+    while true
+        h = Atomix.@atomic sq[1]
+        h >= (Atomix.@atomic sq[2]) && return Int32(0)
+        (Atomix.@atomicreplace sq[1] h => h + Int32(1)).success || continue
+        r = Atomix.@atomicreplace sq[2 + Int(h) + 1] Int32(0) => Int32(-1)
+        r.success && continue
+        return r.old
+    end
+end
+
 # one read of a dependency cell at the device's coherence point
 @inline _rdy(arr, idx, target) = (Atomix.@atomic arr[idx] += zero(eltype(arr))) == target
 
@@ -1632,7 +1658,7 @@ end
                                     @Const(wbase), wupd, wpdone2, wtrsml, wcbl, scap, epsc, d, @Const(super_ptr),
                                     @Const(pl_c), @Const(pl_q0), @Const(pl_q1), wcell, @Const(wcbase),
                                     @Const(psg), pivot_kind, gpiv, @Const(psgo), @Const(gperm), @Const(aux),
-                                    rdone, prm::SDS._LDLTDevice, ::Val{LDL}, ::Val{WG}, ::Val{PIV},
+                                    rdone, @Const(sptr), @Const(slst), sq, prm::SDS._LDLTDevice, ::Val{LDL}, ::Val{WG}, ::Val{PIV},
                                     ::Val{TRY}) where {LDL, WG, PIV, TRY}
     @uniform TT = eltype(factor)
     @uniform RT = real(eltype(factor))
@@ -1652,16 +1678,18 @@ end
     go = @localmem Int32 (1,)
     @inbounds begin
     if TRY
-        # spin-free rounds: a role runs only if it has not run yet and every counter it would wait on
-        # is already at its target; otherwise its workgroup exits and a later round retries it
+        # spin-free rounds: a workgroup runs its role if every counter the role would wait on is already at
+        # its target, else a queued ready role; with neither it exits, and a later round retries its role
         if li == 1
-            go[1] = _role_ready(G, rdone, role, ra, rb, rc, nchild, arrived, ea_left, panel_done, trsm_left,
-                                cb_done, pl_c, wbase, wupd, wpdone2, wtrsml, wcbl, wcell, wcbase,
-                                front_nrows, front_ncols) ? Int32(1) : Int32(0)
+            go[1] = (_role_ready(G, rdone, role, ra, rb, rc, nchild, arrived, ea_left, panel_done, trsm_left,
+                                 cb_done, pl_c, wbase, wupd, wpdone2, wtrsml, wcbl, wcell, wcbase,
+                                 front_nrows, front_ncols) && _claim!(rdone, G)) ? Int32(G) : _sf_pop!(sq)
         end
         @synchronize
     end
-    if !TRY || go[1] != Int32(0)
+    TRY && (G = Int(go[1]))
+    act = !TRY || G != 0
+    while act
         r = role[G]
         if r == ROLE_EA
             # extend-add, parent pull (T35): one block of the parent's columns; the children in child_list
@@ -2303,9 +2331,32 @@ end
                 pv > 0 && (Atomix.@atomic arrived[pv] += Int32(1))
             end
         end
-        if TRY && li == 1
-            rdone[G] = Int32(1)
-            Atomix.@atomic rdone[length(rdone)] += Int32(-1)
+        if TRY
+            # chaining: done, then claim a role this one may have made ready and run it in this workgroup
+            if li == 1
+                rdone[G] = Int32(1)
+                Atomix.@atomic rdone[length(rdone)] += Int32(-1)
+                nx = Int32(0)
+                for q in Int(sptr[G]):(Int(sptr[G + 1]) - 1)
+                    c = Int(slst[q])
+                    if _role_ready(c, rdone, role, ra, rb, rc, nchild, arrived, ea_left, panel_done, trsm_left,
+                                   cb_done, pl_c, wbase, wupd, wpdone2, wtrsml, wcbl, wcell, wcbase,
+                                   front_nrows, front_ncols) && _claim!(rdone, c)
+                        if nx == Int32(0)
+                            nx = Int32(c)                 # run the first here
+                        else
+                            _sf_push!(sq, rdone, c)       # queue the others for idle workgroups
+                        end
+                    end
+                end
+                nx == Int32(0) && (nx = _sf_pop!(sq))
+                go[1] = nx
+            end
+            @synchronize
+            G = Int(go[1])
+            act = G != 0
+        else
+            act = false
         end
     end
     end
@@ -2749,6 +2800,7 @@ function build_fused_plan(s; ldl::Bool = false, inkernel_wides::Union{Nothing, B
 
     SDS._log(SDS.LOG_DEBUG, () -> "fused plan: $(length(role)) roles, $(length(segments)) segments, " *
                                   "$(length(wides)) host wide fronts")
+    succ = SPIN_FREE[] ? _sf_successors(role, ra, rb, rc, wt_h, S) : (ones(Int32, length(role) + 1), Int32[0])
     return (; role = _dvec(backend, role), ra = _dvec(backend, ra), rb = _dvec(backend, rb),
             rc = _dvec(backend, rc), wides, ssub, segments,
             cb2 = _dvec(backend, Int32.(cb2_h)), cb2_h, pcb = KA.zeros(backend, T, off - 1),
@@ -2770,6 +2822,9 @@ function build_fused_plan(s; ldl::Bool = false, inkernel_wides::Union{Nothing, B
             # spin-free rounds (SPIN_FREE): done flag per role, and in the last slot minus the roles done
             rdone = KA.zeros(backend, Int32, length(role) + 1), srounds = Ref(0),
             swin = Tuple{Int, Int}[],
+            # chaining (spin-free): the roles each role may make ready, CSR
+            sptr = _dvec(backend, succ[1]), slst = _dvec(backend, succ[2]),
+            sq = KA.zeros(backend, Int32, length(role) + 2),
             # the extend-add lists and the wide-tile cell counters (T35)
             pl_c = _dvec(backend, pl_c), pl_q0 = _dvec(backend, pl_q0),
             pl_q1 = _dvec(backend, pl_q1), wcell = KA.zeros(backend, Int32, max(nwcells, 1)),
@@ -2793,6 +2848,18 @@ const SPIN_FREE = Ref(false)
 const SPIN_FREE_STATS = Ref{Any}((rounds = 0, extra = 0))
 const SF_INCOMPLETE = typemin(Int32)    # the info of a spin-free factorization with roles left
 const SF_LATE = Ref(4)
+const SF_MARGIN = Ref(2)
+const SF_TIMING = Ref(false)            # bench only: synchronize around each launch and record its time
+const SF_TIMES = Float64[]
+function _sf_timed(f, backend)
+    SF_TIMING[] || return f()
+    KA.synchronize(backend)
+    t = time_ns()
+    f()
+    KA.synchronize(backend)
+    push!(SF_TIMES, (time_ns() - t) / 1e6)
+    return nothing
+end
 const SF_MISSES = Ref(0)                # factorizations that needed rounds after their windows
 _sf_active(fp) = SPIN_FREE[] && length(fp.segments) == 1 && isempty(fp.segments[1][3])
 _sf_left(fp, count) = Int(Array(view(fp.rdone, length(fp.rdone):length(fp.rdone)))[1]) + count
@@ -2800,6 +2867,7 @@ _sf_left(fp, count) = Int(Array(view(fp.rdone, length(fp.rdone):length(fp.rdone)
 function _spinfree_rounds!(launch, fp, base, count)
     count > 0 || return nothing
     fill!(fp.rdone, Int32(0))
+    fill!(fp.sq, Int32(0))
     if fp.srounds[] == 0                 # calibration: one host read per round
         rnd = zeros(Int, count)          # the round each role ran in
         R = 0
@@ -2825,10 +2893,78 @@ function _spinfree_rounds!(launch, fp, base, count)
         for (lo, hi) in fp.swin
             hi >= lo && launch(base + lo - 1, hi - lo + 1, Val(true))
         end
+        for _ in 1:SF_MARGIN[]           # rounds over every role for what ran later than in the calibration
+            launch(base, count, Val(true))
+        end
     end
     SPIN_FREE_STATS[] = (rounds = fp.srounds[], extra = 0, roles = count,
                          launched = sum(((lo, hi),) -> max(hi - lo + 1, 0), fp.swin; init = 0))
     return nothing
+end
+
+const SF_SUCC_CAP = Ref(16)
+
+# the roles whose waits role g's signals may complete (filtered at run time by _role_ready), at most
+# SF_SUCC_CAP each: a front's next stage, and the parent's (and the wide target's) first stage
+function _sf_successors(role, ra, rb, rc, wt, S)
+    par = S.partition.snparent
+    fc = Array(S.front_ncols)
+    n = length(role)
+    byv = Dict{Tuple{Int8, Int}, Vector{Int}}()
+    byk = Dict{Tuple{Int8, Int, Int}, Vector{Int}}()
+    for g in 1:n
+        r = role[g]
+        v = Int(ra[g])
+        push!(get!(byv, (r, v), Int[]), g)
+        k = r == ROLE_WPANEL ? Int(rb[g]) : r == ROLE_WTRSM ? Int(rc[g]) : r == ROLE_WTILE ? Int(rc[g]) ÷ 1024 : 0
+        k > 0 && push!(get!(byk, (r, v, k), Int[]), g)
+    end
+    V(r, v) = get(byv, (r, v), Int[])
+    K(r, v, k) = get(byk, (r, v, k), Int[])
+    up(v) = (p = Int(par[v]); p > 0 ? vcat(V(ROLE_PANEL_B, p), V(ROLE_EA, p)) : Int[])
+    fstage(x) = x > 0 ? vcat(V(ROLE_PANEL_C, x), K(ROLE_WPANEL, x, 1)) : Int[]
+    function corner(g)                    # the absolute first row and column of a wide tile
+        v = Int(ra[g]); k = Int(rc[g]) ÷ 1024; w = Int(fc[v])
+        c0 = (k - 1) * 64
+        rb0 = c0 + min(64, w - c0)
+        return (rb0 + (Int(rb[g]) - 1) * TILE, rb0 + (Int(rc[g]) % 1024 - 1) * TILE)
+    end
+    function near(g, ts)                  # the tiles of the next panel nearest to tile g
+        i0, j0 = corner(g)
+        return sort(ts; by = t -> (c = corner(t); max(abs(c[1] - i0), abs(c[2] - j0))))
+    end
+    ptr = Int32[1]
+    lst = Int32[]
+    for g in 1:n
+        r = role[g]
+        v = Int(ra[g])
+        c = if r == ROLE_EA
+            fstage(v)
+        elseif r == ROLE_PANEL_B || r == ROLE_PANEL_C
+            vcat(V(ROLE_TRSM, v), V(ROLE_TILE, v), up(v))
+        elseif r == ROLE_TRSM
+            vcat(V(ROLE_TILE, v), up(v))
+        elseif r == ROLE_TILE
+            vcat(up(v), fstage(Int(wt[v])))
+        elseif r == ROLE_WPANEL
+            vcat(K(ROLE_WTRSM, v, Int(rb[g])), V(ROLE_WSIG, v))
+        elseif r == ROLE_WTRSM
+            vcat(K(ROLE_WTILE, v, Int(rc[g])), V(ROLE_WSIG, v))
+        elseif r == ROLE_WTILE
+            k = Int(rc[g]) ÷ 1024
+            vcat(K(ROLE_WPANEL, v, k + 1), near(g, K(ROLE_WTILE, v, k + 1)), V(ROLE_WSIG, v))
+        elseif r == ROLE_WSIG
+            up(v)
+        else
+            Int[]
+        end
+        c = filter(!=(g), c)
+        length(c) > SF_SUCC_CAP[] && (c = c[1:SF_SUCC_CAP[]])
+        append!(lst, Int32.(c))
+        push!(ptr, Int32(length(lst) + 1))
+    end
+    isempty(lst) && push!(lst, Int32(0))
+    return ptr, lst
 end
 
 @kernel function _sf_flag_kernel!(info, slot, @Const(rdone), count)
@@ -2886,7 +3022,7 @@ function _fact_launch!(s, nzval, fp, base, count, tryv)
         fp.scap, real(eltype(N.factor))(fp.pivot_eps), N.d,
         S.super_ptr, fp.pl_c, fp.pl_q0, fp.pl_q1, fp.wcell,
         fp.wcbase, fp.psg, N.pivot_kind, gpiv, psgo, gperm, aux,
-        fp.rdone, fp.prm, fp.ldlv, fp.wgv, fp.pivv, tryv;
+        fp.rdone, fp.sptr, fp.slst, fp.sq, fp.prm, fp.ldlv, fp.wgv, fp.pivv, tryv;
         ndrange = fp.wgf * count)
     return nothing
 end
@@ -2938,7 +3074,8 @@ function refact_fused_launches!(s, nzval, fp)
     # destructured, not splatted into the launch: a splat into this many arguments is not inlined, and the launch
     # would box its arguments
     gpiv, psgo, gperm, aux = _fused_pivot_args(fp.pivv, N, S, fp)
-    launch(base, count, tryv) = _fact_launch!(s, nzval, fp, base, count, tryv)
+    launch(base, count, tryv) = _sf_timed(() -> _fact_launch!(s, nzval, fp, base, count, tryv), backend)
+    SF_TIMING[] && empty!(SF_TIMES)
     if _sf_active(fp)
         _spinfree_rounds!(launch, fp, fp.segments[1][1], fp.segments[1][2])
     else
