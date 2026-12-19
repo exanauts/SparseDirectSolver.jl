@@ -40,6 +40,18 @@ SparseDirectSolver.forward_progress(::ROCBackend) = true
 # the GCN architecture of the current device, for the per-architecture defaults of the fused pipeline
 SparseDirectSolver.device_arch(::ROCBackend) = HIP.gcn_arch(AMDGPU.device())
 
+# the resident capacity of a KernelAbstractions kernel for these arguments: the HIP occupancy of the
+# compiled function (workgroups per CU) times the CUs of the current device
+function SparseDirectSolver.Fused._resident_wgs(::ROCBackend, obj, wg, args...)
+    KA = SparseDirectSolver.KernelAbstractions
+    iterspace, _ = KA.partition(obj, (wg,), (wg,))
+    ctx = KA.mkcontext(obj, (wg,), iterspace)
+    k = AMDGPU.@roc launch=false maxthreads=wg obj.f(ctx, args...)
+    n = Ref{Cint}(0)
+    HIP.hipModuleOccupancyMaxActiveBlocksPerMultiprocessor(n, k.fun.handle, Cint(wg), Csize_t(0))
+    return Int(n[]) * Int(HIP.properties(AMDGPU.device()).multiProcessorCount)
+end
+
 # ---------------------------------------------------------------------------
 # vendor dense bindings (see `src/dense/vendor.jl` for the contracts)
 
