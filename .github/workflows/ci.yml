@@ -11,7 +11,7 @@ on:
         required: true
         default: 'sf'
         type: choice
-        options: ['sf', 'phase']
+        options: ['sf', 'phase', 'igc']
       resk:
         description: 'Intel: resident workgroups per Xe core of the hybrid'
         required: false
@@ -70,6 +70,14 @@ jobs:
           git clone -q https://github.com/madsuite-org/MadNLP.jl bench/carp/madnlp-nosync
           git -C bench/carp/madnlp-nosync checkout -q carp/nosync
           julia --project=bench/carp -e 'using Pkg; Pkg.instantiate()'
+          if [ "${{ inputs.job }}" = igc ]; then
+            set +e; rc=0
+            CFG=base GPU=intel julia -t 16 --project=bench/carp bench/carp/igc.jl 2>&1 | tee -a bench/carp/results.log; rc=$((rc|PIPESTATUS[0]))
+            CFG=sg16 SG=16 GPU=intel julia -t 16 --project=bench/carp bench/carp/igc.jl 2>&1 | tee -a bench/carp/results.log; rc=$((rc|PIPESTATUS[0]))
+            CFG=grf256 ZEFLAGS="-ze-opt-large-register-file" GPU=intel julia -t 16 --project=bench/carp bench/carp/igc.jl 2>&1 | tee -a bench/carp/results.log; rc=$((rc|PIPESTATUS[0]))
+            CFG=sg16_grf256 SG=16 ZEFLAGS="-ze-opt-large-register-file" GPU=intel julia -t 16 --project=bench/carp bench/carp/igc.jl 2>&1 | tee -a bench/carp/results.log; rc=$((rc|PIPESTATUS[0]))
+            exit $rc
+          fi
           if [ "${{ inputs.job }}" = phase ]; then
             GPU=intel julia -t 16 --project=bench/carp bench/carp/phase.jl 2>&1 | tee bench/carp/results.log; exit ${PIPESTATUS[0]}
           fi
@@ -83,3 +91,5 @@ jobs:
             bench/carp/sf.csv
             bench/carp/sf_launch.txt
             bench/carp/phase.csv
+            bench/carp/igc.csv
+            bench/carp/kernels.txt
