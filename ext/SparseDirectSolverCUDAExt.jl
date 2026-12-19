@@ -34,6 +34,17 @@ SparseDirectSolver.max_local_bytes(::CUDABackend) = 49152
 # resident workgroups make progress while others spin (the fused solve of solve_alg = "algo1", T36)
 SparseDirectSolver.forward_progress(::CUDABackend) = true
 
+# the resident capacity of a KernelAbstractions kernel for these arguments: blocks per SM (the occupancy API on
+# the compiled function) times the SMs of the current device
+function SparseDirectSolver.Fused._resident_wgs(backend::CUDABackend, obj, wg, args...)
+    KA = SparseDirectSolver.KernelAbstractions
+    iterspace, _ = KA.partition(obj, (wg,), (wg,))
+    ctx = KA.mkcontext(obj, (wg,), iterspace)
+    k = CUDACore.@cuda launch=false always_inline=backend.always_inline maxthreads=wg obj.f(ctx, args...)
+    return CUDACore.active_blocks(k.fun, wg) *
+           Int(CUDACore.attribute(CUDACore.device(), CUDACore.DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT))
+end
+
 """
     max_threads_per_multiprocessor(::CUDABackend) -> Int
 

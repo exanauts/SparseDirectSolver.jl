@@ -1579,6 +1579,15 @@ end
     return nothing
 end
 
+# the next role of the resident launch not yet done (0: none left)
+@inline function _sf_ticket!(stk, rdone, base, lastG)
+    while true
+        G = Int(base) + Int(Atomix.@atomic stk[1] += Int32(1))
+        G > Int(lastG) && return Int32(0)
+        rdone[G] == Int32(1) || return Int32(G)
+    end
+end
+
 @inline function _sf_pop!(sq)
     while true
         h = Atomix.@atomic sq[1]
@@ -1658,8 +1667,8 @@ end
                                     @Const(wbase), wupd, wpdone2, wtrsml, wcbl, scap, epsc, d, @Const(super_ptr),
                                     @Const(pl_c), @Const(pl_q0), @Const(pl_q1), wcell, @Const(wcbase),
                                     @Const(psg), pivot_kind, gpiv, @Const(psgo), @Const(gperm), @Const(aux),
-                                    rdone, @Const(sptr), @Const(slst), sq, prm::SDS._LDLTDevice, ::Val{LDL}, ::Val{WG}, ::Val{PIV},
-                                    ::Val{TRY}) where {LDL, WG, PIV, TRY}
+                                    rdone, @Const(sptr), @Const(slst), sq, stk, lastG, prm::SDS._LDLTDevice, ::Val{LDL}, ::Val{WG}, ::Val{PIV},
+                                    ::Val{TRY}, ::Val{RES}) where {LDL, WG, PIV, TRY, RES}
     @uniform TT = eltype(factor)
     @uniform RT = real(eltype(factor))
     @uniform IT = eltype(front_ptr)
@@ -1687,8 +1696,16 @@ end
         end
         @synchronize
     end
-    TRY && (G = Int(go[1]))
-    act = !TRY || G != 0
+    if RES
+        # resident launch (every workgroup co-resident): roles by ticket in plan order, skipping the done ones,
+        # so a role waits only on roles taken earlier by running workgroups
+        if li == 1
+            go[1] = _sf_ticket!(stk, rdone, base, lastG)
+        end
+        @synchronize
+    end
+    (TRY || RES) && (G = Int(go[1]))
+    act = !(TRY || RES) || G != 0
     while act
         r = role[G]
         if r == ROLE_EA
@@ -2355,6 +2372,15 @@ end
             @synchronize
             G = Int(go[1])
             act = G != 0
+        elseif RES
+            if li == 1
+                rdone[G] = Int32(1)
+                Atomix.@atomic rdone[length(rdone)] += Int32(-1)
+                go[1] = _sf_ticket!(stk, rdone, base, lastG)
+            end
+            @synchronize
+            G = Int(go[1])
+            act = G != 0
         else
             act = false
         end
@@ -2824,7 +2850,10 @@ function build_fused_plan(s; ldl::Bool = false, inkernel_wides::Union{Nothing, B
             swin = Tuple{Int, Int}[],
             # chaining (spin-free): the roles each role may make ready, CSR
             sptr = _dvec(backend, succ[1]), slst = _dvec(backend, succ[2]),
-            sq = KA.zeros(backend, Int32, length(role) + 2),
+            sq = KA.zeros(backend, Int32, length(role) + 2), stk = KA.zeros(backend, Int32, 1), sres = Ref(0),
+            # hybrid: the first wide role; the rounds cover the roles before it, the resident launch the rest
+            sfirstwide = something(findfirst(r -> r in (ROLE_WPANEL, ROLE_WTRSM, ROLE_WTILE, ROLE_WSIG), role),
+                                   length(role) + 1),
             # the extend-add lists and the wide-tile cell counters (T35)
             pl_c = _dvec(backend, pl_c), pl_q0 = _dvec(backend, pl_q0),
             pl_q1 = _dvec(backend, pl_q1), wcell = KA.zeros(backend, Int32, max(nwcells, 1)),
@@ -2849,6 +2878,15 @@ const SPIN_FREE_STATS = Ref{Any}((rounds = 0, extra = 0))
 const SF_INCOMPLETE = typemin(Int32)    # the info of a spin-free factorization with roles left
 const SF_LATE = Ref(4)
 const SF_MARGIN = Ref(2)
+# hybrid: workgroups of the resident launch after the rounds (0: no resident launch, rounds over every role).
+# Every one of them must be co-resident on the device, which makes the waits of that launch safe
+const SF_RES_WGS = Ref(0)
+const SF_MINPROG = Ref(0.02)
+# the number of workgroups of `obj` (workgroup size wg) the device keeps resident at once for these arguments;
+# 0 when the backend cannot tell (the extensions implement it)
+_resident_wgs(backend, obj, wg, args...) = 0
+const SF_RES_FRACTION = Ref(1.0)       # bench: the share of the resident capacity the hybrid launches
+const SF_SPLIT_WIDE = Ref(false)
 const SF_TIMING = Ref(false)            # bench only: synchronize around each launch and record its time
 const SF_TIMES = Float64[]
 function _sf_timed(f, backend)
@@ -2864,24 +2902,30 @@ const SF_MISSES = Ref(0)                # factorizations that needed rounds afte
 _sf_active(fp) = SPIN_FREE[] && length(fp.segments) == 1 && isempty(fp.segments[1][3])
 _sf_left(fp, count) = Int(Array(view(fp.rdone, length(fp.rdone):length(fp.rdone)))[1]) + count
 
-function _spinfree_rounds!(launch, fp, base, count)
+function _spinfree_rounds!(launch, launchres, fp, base, count)
     count > 0 || return nothing
     fill!(fp.rdone, Int32(0))
     fill!(fp.sq, Int32(0))
+    hybrid = SF_RES_WGS[] != 0
+    # rounds over every role; in the hybrid they stop once a round completes fewer than SF_MINPROG of them
+    nlow = SF_SPLIT_WIDE[] && hybrid ? clamp(fp.sfirstwide - 1 - base, 0, count) : count
+    hybrid && SF_MINPROG[] >= 1 && (nlow = 0)     # bench: no rounds, the resident launch alone
     if fp.srounds[] == 0                 # calibration: one host read per round
-        rnd = zeros(Int, count)          # the round each role ran in
+        rnd = zeros(Int, nlow)           # the round each role ran in
         R = 0
-        while true
-            launch(base, count, Val(true))
+        while nlow > 0
+            launch(base, nlow, Val(true))
             R += 1
             h = Array(fp.rdone)
-            for i in 1:count
-                (rnd[i] == 0 && h[base + i] != 0) && (rnd[i] = R)
+            prog = 0
+            for i in 1:nlow
+                (rnd[i] == 0 && h[base + i] != 0) && (rnd[i] = R; prog += 1)
             end
-            h[end] + count == 0 && break
+            all(i -> h[base + i] == 1, 1:nlow) && break
+            hybrid && prog < SF_MINPROG[] * nlow && break
             R > 1_000_000 && error("spin-free rounds did not converge")
         end
-        fp.srounds[] = R
+        fp.srounds[] = max(R, 1)
         # each later round launches the roles that ran here from SF_LATE rounds before it to one round after it
         empty!(fp.swin)
         for k in 1:R
@@ -2893,11 +2937,15 @@ function _spinfree_rounds!(launch, fp, base, count)
         for (lo, hi) in fp.swin
             hi >= lo && launch(base + lo - 1, hi - lo + 1, Val(true))
         end
-        for _ in 1:SF_MARGIN[]           # rounds over every role for what ran later than in the calibration
-            launch(base, count, Val(true))
+        for _ in 1:(hybrid ? 0 : SF_MARGIN[])   # rounds over every role for what ran later than in the calibration
+            nlow > 0 && launch(base, nlow, Val(true))
         end
     end
-    SPIN_FREE_STATS[] = (rounds = fp.srounds[], extra = 0, roles = count,
+    if hybrid                            # the rest (and anything the rounds left): one resident launch
+        fill!(fp.stk, Int32(0))
+        launchres(base, count, SF_RES_WGS[] < 0 ? -1 : SF_RES_WGS[])
+    end
+    SPIN_FREE_STATS[] = (rounds = fp.srounds[], extra = 0, roles = count, low = nlow,
                          launched = sum(((lo, hi),) -> max(hi - lo + 1, 0), fp.swin; init = 0))
     return nothing
 end
@@ -3010,10 +3058,10 @@ function refact_fused!(s, nzval, fp)
 end
 
 # one launch of the fused factorization kernel over the roles base+1 .. base+count
-function _fact_launch!(s, nzval, fp, base, count, tryv)
+function _fact_launch!(s, nzval, fp, base, count, tryv, resv = Val(false), lastG = 0, ngroups = count)
     N, S = s.numeric, s.symbolic
     gpiv, psgo, gperm, aux = _fused_pivot_args(fp.pivv, N, S, fp)
-    fp.kfact(N.factor, N.stack, fp.pcb, N.info, nzval, S.amap, S.amap_ptr,
+    args = (N.factor, N.stack, fp.pcb, N.info, nzval, S.amap, S.amap_ptr,
         S.amap_src, fp.cb2, fp.wt, fp.role, fp.ra, fp.rb, fp.rc, fp.nchild,
         fp.arrived, fp.ea, fp.pdone, fp.trsm, fp.tiles, fp.tiles_base, fp.cbd,
         S.snparent, S.front_ptr, S.front_nrows, S.front_ncols,
@@ -3022,8 +3070,15 @@ function _fact_launch!(s, nzval, fp, base, count, tryv)
         fp.scap, real(eltype(N.factor))(fp.pivot_eps), N.d,
         S.super_ptr, fp.pl_c, fp.pl_q0, fp.pl_q1, fp.wcell,
         fp.wcbase, fp.psg, N.pivot_kind, gpiv, psgo, gperm, aux,
-        fp.rdone, fp.sptr, fp.slst, fp.sq, fp.prm, fp.ldlv, fp.wgv, fp.pivv, tryv;
-        ndrange = fp.wgf * count)
+        fp.rdone, fp.sptr, fp.slst, fp.sq, fp.stk, Int32(lastG), fp.prm, fp.ldlv, fp.wgv, fp.pivv, tryv, resv)
+    if ngroups < 0                       # the resident capacity, measured once per plan
+        if fp.sres[] == 0
+            fp.sres[] = _resident_wgs(KA.get_backend(N.factor), fp.kfact, fp.wgf, args...)
+            fp.sres[] > 0 || error("the backend cannot tell its resident workgroup count; set SF_RES_WGS")
+        end
+        ngroups = max(1, floor(Int, SF_RES_FRACTION[] * fp.sres[]))
+    end
+    fp.kfact(args...; ndrange = fp.wgf * ngroups)
     return nothing
 end
 
@@ -3075,9 +3130,11 @@ function refact_fused_launches!(s, nzval, fp)
     # would box its arguments
     gpiv, psgo, gperm, aux = _fused_pivot_args(fp.pivv, N, S, fp)
     launch(base, count, tryv) = _sf_timed(() -> _fact_launch!(s, nzval, fp, base, count, tryv), backend)
+    launchres(base, count, ng) = _sf_timed(() -> _fact_launch!(s, nzval, fp, base, count, Val(false), Val(true),
+                                                               base + count, ng), backend)
     SF_TIMING[] && empty!(SF_TIMES)
     if _sf_active(fp)
-        _spinfree_rounds!(launch, fp, fp.segments[1][1], fp.segments[1][2])
+        _spinfree_rounds!(launch, launchres, fp, fp.segments[1][1], fp.segments[1][2])
     else
     for (base, count, gwides) in fp.segments
         count > 0 && launch(base, count, Val(false))
