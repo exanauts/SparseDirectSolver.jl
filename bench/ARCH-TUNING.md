@@ -344,5 +344,5 @@ settings refactorize 27–45% faster on the 2048-thread parts and 1–7% faster 
 and solve 17–56% faster on all of them. The H100 and the 1536-thread sm_86 parts take the defaults of their class
 without a measurement.
 
-The solves of the table were measured before the correction step of the forward sweep, which costs 1–4% of a solve
-(GV100: lap2d_300 1.62 → 1.68 ms, lap3d_30 1.88 → 1.90 ms).
+The solves of the table were measured before the correction step of the forward sweep, which costs 1–15% of a solve
+on the GV100 (lap3d_30 1.88 → 1.90 ms, lap2d_300 1.62 → 1.68 ms, acopf78484 1.35 → 1.55 ms).
