@@ -1464,13 +1464,7 @@ end
         if j <= w && st[1] == Int32(0)
             dk = pv[1]
             li == 1 && (sh[SDS._packed(j, j, 64)] = dk)   # the (replaced) pivot; the loop below reads i, k > j only
-            r = w - j
-            for q in (li - 1):WG:(r * (r + 1) ÷ 2 - 1)
-                a, b = SDS._tri_decode(q, r)
-                i = j + a
-                k = j + b
-                sh[SDS._packed(i, k, 64)] -= sh[SDS._packed(i, j, 64)] * dk * sh[SDS._packed(k, j, 64)]
-            end
+            _panel_rank1!(sh, j, w, dk, li, Val(true), Val(WG))
         end
     end
     return nothing
@@ -1535,6 +1529,27 @@ end
         end
         z < Int32(0) && (scratch[1] = z)
         pause = min(pause << 1, scap)
+    end
+    return nothing
+end
+
+# rank-1 update of the trailing triangle of the packed pivot block by its column j (Int32 indices: the enumeration of
+# the triangle is most of the work)
+@inline function _panel_rank1!(sh, j, w, dk, li, ::Val{LDL}, ::Val{WG}) where {LDL, WG}
+    @inbounds begin
+        r = (w - j) % Int32
+        pj = SDS._packed(j, j, 64) % Int32          # the entry (j + a, j) is at pj + a
+        q = (li - 1) % Int32
+        n = r * (r + Int32(1)) ÷ Int32(2)
+        while q < n
+            a, b = SDS._tri_decode(q, r)
+            # column j + b starts b * (64 - j + 1) - b * (b - 1) / 2 entries after column j
+            pk = pj + b * (Int32(65) - j % Int32) - b * (b - Int32(1)) ÷ Int32(2)
+            x = sh[pj + a]
+            LDL && (x *= dk)
+            sh[pk + a - b] -= x * conj(sh[pj + b])
+            q += WG % Int32
+        end
     end
     return nothing
 end
@@ -1767,7 +1782,10 @@ end
                     if LDL
                         _front_ldl_scale!(sh, st, piv, j, v, li, front_ncols, Val(WG))
                     else
-                        SDS._front_chol_scale!(sh, st, j, v, li, front_ncols, epsc, Val(64), Val(WG))
+                        if st[1] == Int32(0)
+                            li == 1 && (sh[SDS._packed(j, j, 64)] = sqrt(max(real(sh[SDS._packed(j, j, 64)]), epsc)))
+                            _panel_rank1!(sh, j, w, one(RT), li, Val(false), Val(WG))
+                        end
                     end
                     @synchronize
                 end
@@ -2045,15 +2063,7 @@ end
                 end
                 @synchronize
                 if st[1] == Int32(0)
-                    nr = kb - j                      # the trailing triangle only, as the narrow panels
-                    for q in (li - 1):WG:(nr * (nr + 1) ÷ 2 - 1)
-                        a, b = SDS._tri_decode(q, nr)
-                        ii = j + a
-                        jj = j + b
-                        sh[SDS._packed(ii, jj, 64)] -= LDL ?
-                            sh[SDS._packed(ii, j, 64)] * pvt * sh[SDS._packed(jj, j, 64)] :
-                            sh[SDS._packed(ii, j, 64)] * sh[SDS._packed(jj, j, 64)]
-                    end
+                    _panel_rank1!(sh, j, kb, LDL ? pvt : one(pvt), li, Val(LDL), Val(WG))
                 end
                 @synchronize
             end
