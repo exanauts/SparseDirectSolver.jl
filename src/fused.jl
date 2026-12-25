@@ -1539,6 +1539,50 @@ end
     return nothing
 end
 
+# row i of a panel solved against the pivot block in `sh` (packed, 64): x[k] = (x[k] - sum_{j<k} l[j] sh[k, j]) / sh[k, k]
+# over the `w` columns that start at factor index q0 (stride f), four columns at a time: each earlier entry l[j] is read
+# once per four columns. The terms are subtracted by increasing j, as in the column-by-column loop
+@inline function _solve_row!(factor, sh, q0, f, w, ::Val{LDL}) where {LDL}
+    @inbounds begin
+        k0 = zero(w)
+        while k0 + 4 <= w
+            q = q0 + k0 * f
+            x1 = factor[q]; x2 = factor[q + f]; x3 = factor[q + 2f]; x4 = factor[q + 3f]
+            for j in one(w):k0
+                l = factor[q0 + (j - 1) * f]
+                LDL && (l *= real(sh[SDS._packed(j, j, 64)]))
+                p = SDS._packed(k0 + 1, j, 64)
+                x1 -= l * sh[p]; x2 -= l * sh[p + 1]; x3 -= l * sh[p + 2]; x4 -= l * sh[p + 3]
+            end
+            p1 = SDS._packed(k0 + 1, k0 + 1, 64); p2 = SDS._packed(k0 + 2, k0 + 2, 64)
+            p3 = SDS._packed(k0 + 3, k0 + 3, 64); p4 = SDS._packed(k0 + 4, k0 + 4, 64)
+            d1 = sh[p1]; d2 = sh[p2]; d3 = sh[p3]
+            x1 /= d1
+            l = LDL ? x1 * real(d1) : x1
+            x2 -= l * sh[p1 + 1]; x3 -= l * sh[p1 + 2]; x4 -= l * sh[p1 + 3]
+            x2 /= d2
+            l = LDL ? x2 * real(d2) : x2
+            x3 -= l * sh[p2 + 1]; x4 -= l * sh[p2 + 2]
+            x3 /= d3
+            l = LDL ? x3 * real(d3) : x3
+            x4 -= l * sh[p3 + 1]
+            x4 /= sh[p4]
+            factor[q] = x1; factor[q + f] = x2; factor[q + 2f] = x3; factor[q + 3f] = x4
+            k0 += 4 % typeof(w)
+        end
+        for k in (k0 + one(w)):w
+            x = factor[q0 + (k - 1) * f]
+            for j in one(w):(k - one(w))
+                l = factor[q0 + (j - 1) * f]
+                LDL && (l *= real(sh[SDS._packed(j, j, 64)]))
+                x -= l * sh[SDS._packed(k, j, 64)]
+            end
+            factor[q0 + (k - 1) * f] = x / sh[SDS._packed(k, k, 64)]
+        end
+    end
+    return nothing
+end
+
 @kernel function fused_fact_kernel!(factor, stack, pcb, info, @Const(nzval), @Const(amap), @Const(amap_ptr),
                                     @Const(amap_src), @Const(cb2), @Const(wt), @Const(role), @Const(ra), @Const(rb), @Const(rc),
                                     @Const(nchild), arrived, ea_left, panel_done, trsm_left, tiles_left,
@@ -1735,15 +1779,7 @@ end
                 end
                 if st[1] == Int32(0) && m <= SYRK_IN
                     for i in (w + li):WG:f
-                        for kk in 1:w
-                            x = factor[p0 + (kk - 1) * f + i - 1]
-                            for j in 1:(kk - 1)
-                                lij = factor[p0 + (j - 1) * f + i - 1]
-                                x -= LDL ? lij * (real(sh[SDS._packed(j, j, 64)]) * sh[SDS._packed(kk, j, 64)]) :
-                                           lij * sh[SDS._packed(kk, j, 64)]
-                            end
-                            factor[p0 + (kk - 1) * f + i - 1] = x / sh[SDS._packed(kk, kk, 64)]
-                        end
+                        _solve_row!(factor, sh, p0 + i - 1, f, w, Val(LDL))
                     end
                 end
             end
@@ -1811,17 +1847,7 @@ end
             @synchronize
             if info[v] == Int32(0)
                 i = w + (Int(rb[G]) - 1) * WG + li
-                if i <= f
-                    for kk in 1:w
-                        x = factor[p0 + (kk - 1) * f + i - 1]
-                        for j in 1:(kk - 1)
-                            lij = factor[p0 + (j - 1) * f + i - 1]
-                            x -= LDL ? lij * (real(sh[SDS._packed(j, j, 64)]) * sh[SDS._packed(kk, j, 64)]) :
-                                       lij * sh[SDS._packed(kk, j, 64)]
-                        end
-                        factor[p0 + (kk - 1) * f + i - 1] = x / sh[SDS._packed(kk, kk, 64)]
-                    end
-                end
+                i <= f && _solve_row!(factor, sh, p0 + i - 1, f, w, Val(LDL))
             end
             @synchronize
             SDS.device_fence(factor)      # ALL threads: each wave drains its own stores (gfx9)
@@ -2074,17 +2100,7 @@ end
             @synchronize
             if info[v] == Int32(0)
                 i = c0 + kb + (ch - 1) * WG + li
-                if i <= f
-                    for kk in 1:kb
-                        x = factor[p0 + (c0 + kk - 1) * f + i - 1]
-                        for j in 1:(kk - 1)
-                            lij = factor[p0 + (c0 + j - 1) * f + i - 1]
-                            x -= LDL ? lij * (real(sh[SDS._packed(j, j, 64)]) * sh[SDS._packed(kk, j, 64)]) :
-                                       lij * sh[SDS._packed(kk, j, 64)]
-                        end
-                        factor[p0 + (c0 + kk - 1) * f + i - 1] = x / sh[SDS._packed(kk, kk, 64)]
-                    end
-                end
+                i <= f && _solve_row!(factor, sh, p0 + c0 * f + i - 1, f, kb, Val(LDL))
             end
             @synchronize
             SDS.device_fence(factor)      # ALL threads: each wave drains its own stores (gfx9)
