@@ -5,6 +5,14 @@ All notable changes to SparseDirectSolver.jl are listed here. The format follows
 [Semantic Versioning](https://semver.org/). Task ids (`TNN`) refer to `TASKS.md`,
 whose Report blocks hold the details and the measurements.
 
+## [Unreleased]
+
+### Changed
+
+- The fused factorization dispatches its workgroups by their estimated start time instead of front by front, so
+  that waiting workgroups hold fewer of the resident slots; the panels and their triangular solves are faster.
+  The factor is unchanged bit for bit.
+
 ## [0.4.1] - 2026-11-17
 
 ### Added

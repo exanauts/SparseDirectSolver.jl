@@ -136,6 +136,35 @@ fused_indefinite_generators(::Type{T}) where {T} = (
     ("kkt_matrix 300+150, indefinite H", () -> kkt_matrix(T, 300, 150, 1.0; hessian = :indefinite)),
 )
 
+# whether the fused plan dispatches every role behind the roles it waits for (a waiting role holds its workgroup
+# slot, so the spin loops may never end otherwise): in each front the extend-adds, then the panel, its TRSMs and its
+# tiles (per 64-column panel of a wide front, the signal last), and each front's panel behind all roles of its children
+function topological_dispatch(F)
+    SF = SDS.Fused
+    fp = F.fp
+    role, ra, rb, rc = Array(fp.role), Array(fp.ra), Array(fp.rb), Array(fp.rc)
+    parent = Array(F.inner.symbolic.snparent)
+    first_panel = Dict{Int, Int}()
+    last_role = Dict{Int, Int}()
+    stage = Dict{Int, Tuple{Int, Int}}()                       # front => (64-column panel, stage) reached
+    ok = true
+    for i in eachindex(role)
+        v, r = Int(ra[i]), role[i]
+        key = r == SF.ROLE_EA ? (0, 0) : r in (SF.ROLE_PANEL_B, SF.ROLE_PANEL_C) ? (1, 1) :
+              r == SF.ROLE_TRSM ? (1, 2) : r == SF.ROLE_TILE ? (1, 3) : r == SF.ROLE_WPANEL ? (Int(rb[i]), 1) :
+              r == SF.ROLE_WTRSM ? (Int(rc[i]), 2) : r == SF.ROLE_WTILE ? (Int(rc[i]) ÷ 1024, 3) : (typemax(Int), 0)
+        ok &= key >= get(stage, v, (0, 0))
+        stage[v] = key
+        key == (1, 1) && (first_panel[v] = i)
+        last_role[v] = i
+    end
+    for (c, i) in last_role
+        p = Int(parent[c])
+        haskey(first_panel, p) && (ok &= i < first_panel[p])
+    end
+    return ok
+end
+
 RUN_SHARED && any(b -> b isa CPU, BACKENDS) && @testset "CPU backend: NotSupportedError" begin
     A = laplacian2d(Float64, 8, 8)
     for structure in ("SPD", "S")
@@ -920,6 +949,7 @@ end
         roles = Array(F.fp.role)
         @test count(==(SDS.Fused.ROLE_EA), roles) > 0          # the ordered extend-add is exercised
         @test count(==(SDS.Fused.ROLE_WTILE), roles) > 0       # and the ordered wide-front tiles
+        @test topological_dispatch(F)                          # no role is dispatched before one it waits for
         factorize!(F)
         @test getparam(F, "info") == 0
         b = rand(T, n)
