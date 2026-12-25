@@ -2019,14 +2019,14 @@ end
                 end
                 @synchronize
                 if st[1] == Int32(0)
-                    for q in (li - 1):WG:(kb * kb - 1)
-                        jj = q ÷ kb + 1
-                        ii = q - (jj - 1) * kb + 1
-                        if ii >= jj && jj > j
-                            sh[SDS._packed(ii, jj, 64)] -= LDL ?
-                                sh[SDS._packed(ii, j, 64)] * pvt * sh[SDS._packed(jj, j, 64)] :
-                                sh[SDS._packed(ii, j, 64)] * sh[SDS._packed(jj, j, 64)]
-                        end
+                    nr = kb - j                      # the trailing triangle only, as the narrow panels
+                    for q in (li - 1):WG:(nr * (nr + 1) ÷ 2 - 1)
+                        a, b = SDS._tri_decode(q, nr)
+                        ii = j + a
+                        jj = j + b
+                        sh[SDS._packed(ii, jj, 64)] -= LDL ?
+                            sh[SDS._packed(ii, j, 64)] * pvt * sh[SDS._packed(jj, j, 64)] :
+                            sh[SDS._packed(ii, j, 64)] * sh[SDS._packed(jj, j, 64)]
                     end
                 end
                 @synchronize
@@ -2332,6 +2332,14 @@ function _sorted_subtree_launch(N::SDS.Numeric{T}, S, nzval, list, ::Val{LDL}, :
     return nothing
 end
 
+# estimated latencies of the roles in microseconds, fitted on a GV100 (Float64) by the pivot columns `w`; only
+# their ratios matter, and only for the dispatch order of `build_fused_plan`, never for the result
+_est_panel(w) = 5.0f0 + 0.046f0 * w^2
+_est_trsm(w) = 3.0f0 + 0.038f0 * w^2
+_est_tile(w) = 8.0f0 + 0.23f0 * w
+_est_ea(nchild, nentry) = 5.0f0 * nchild + 0.005f0 * nentry
+const EST_PANEL_B = 35.0f0                        # the assembly inside ROLE_PANEL_B
+
 # ---------------------------------------------------------------------------
 # host: the topologically ordered role list + counter bases + stream-2 program
 #
@@ -2405,6 +2413,14 @@ function build_fused_plan(s; ldl::Bool = false, inkernel_wides::Union{Nothing, B
     end
 
     role = Int8[]; ra = Int32[]; rb = Int32[]; rc = Int32[]
+    # the dispatch order: `start` holds the estimated start of each role with unlimited resident workgroups,
+    # `done` the estimated completion of each front (0 for the subtree fronts, complete before the launch). A
+    # role that waits holds its workgroup slot, so each segment is dispatched by increasing start (see `emit!`)
+    start = Float32[]
+    done = zeros(Float32, ns)
+    ready = zeros(Float32, ns)                      # completion of the extend-adds of a C-group front
+    emit!(r, a, b, c, t) = (push!(role, r); push!(ra, Int32(a)); push!(rb, Int32(b)); push!(rc, Int32(c));
+                            push!(start, t); nothing)
     wides = Int[]
     ea_left = zeros(Int32, ns)
     trsm_left = zeros(Int32, ns)
@@ -2482,7 +2498,9 @@ function build_fused_plan(s; ldl::Bool = false, inkernel_wides::Union{Nothing, B
             end
             ne = length(pl_c) - e0 + 1
             if ne > 0
-                push!(role, ROLE_EA); push!(ra, Int32(v)); push!(rb, Int32(e0)); push!(rc, Int32(ne))
+                t0 = maximum(c -> done[c], view(pl_c, e0:length(pl_c)))
+                emit!(ROLE_EA, v, e0, ne, t0)
+                ready[v] = max(ready[v], t0 + _est_ea(ne, sum(e -> pl_q1[e] - pl_q0[e], e0:length(pl_c))))
                 ea_left[v] += 1
             end
             Ja = Jb + 1
@@ -2496,6 +2514,7 @@ function build_fused_plan(s; ldl::Bool = false, inkernel_wides::Union{Nothing, B
             cbp[c] > 0 || continue
             if wt_h[c] == v
                 ea_left[v] += 1                  # settled by the child's last write-through tile
+                ready[v] = max(ready[v], done[c])
                 continue
             end
             push!(cs, c)
@@ -2503,24 +2522,27 @@ function build_fused_plan(s; ldl::Bool = false, inkernel_wides::Union{Nothing, B
         isempty(cs) || emit_pull(v, cs)
         return nothing
     end
-    emit_split(v) = begin
+    emit_split(v) = begin                        # done[v]: the end of the panel on entry, of the front on return
         m = rows_h[v] - width_h[v]
         m > SYRK_IN || return nothing
+        w = width_h[v]
         if pivot
             trsm_left[v] = 1                     # the pivoted panel factors the rows below itself
         else
             for ch in 1:cld(m, wgf)
-                push!(role, ROLE_TRSM); push!(ra, Int32(v)); push!(rb, Int32(ch)); push!(rc, Int32(0))
+                emit!(ROLE_TRSM, v, ch, 0, done[v])
                 trsm_left[v] += 1
             end
+            done[v] += _est_trsm(w)
         end
         if cbp[v] > 0
             # ntl, not T: this closure assigns in function scope, and T is the element type
             ntl = cld(m, TILE)
             for tjj in 1:ntl, tii in tjj:ntl
-                push!(role, ROLE_TILE); push!(ra, Int32(v)); push!(rb, Int32(tii)); push!(rc, Int32(tjj))
+                emit!(ROLE_TILE, v, tii, tjj, done[v])
                 tiles_left[v] += 1
             end
+            done[v] += _est_tile(w)
         end
         return nothing
     end
@@ -2543,15 +2565,18 @@ function build_fused_plan(s; ldl::Bool = false, inkernel_wides::Union{Nothing, B
         wcbase_h[v] = Int32(nwcells)
         nwcells += cld(f, TILE) * (cld(f, TILE) + 1) ÷ 2
         append!(wupd_b, zeros(Int32, K)); append!(wtl_b, zeros(Int32, K))
+        t = ready[v]
         for k in 1:K
-            push!(role, ROLE_WPANEL); push!(ra, Int32(v)); push!(rb, Int32(k)); push!(rc, Int32(0))
             c0 = (k - 1) * 64
             kb = min(64, w - c0)
+            emit!(ROLE_WPANEL, v, k, 0, t)
+            t += _est_panel(kb)
             nbelow = f - (c0 + kb)
             nch = cld(nbelow, wgf)
             for ch in 1:nch
-                push!(role, ROLE_WTRSM); push!(ra, Int32(v)); push!(rb, Int32(ch)); push!(rc, Int32(k))
+                emit!(ROLE_WTRSM, v, ch, k, t)
             end
+            t += _est_trsm(kb)
             wtl_b[nwslots + k] = Int32(nch)
             nt = cld(nbelow, TILE)
             # the WTILE role packs rc = k * 1024 + tjj, so tjj must fit in 10 bits;
@@ -2560,14 +2585,15 @@ function build_fused_plan(s; ldl::Bool = false, inkernel_wides::Union{Nothing, B
                 throw(SDS.NotSupportedError("fused plan: wide front with $nbelow rows below " *
                                             "the panel; the WTILE encoding holds cld(rows, $TILE) <= 1023"))
             for tjj in 1:nt, tii in tjj:nt
-                push!(role, ROLE_WTILE); push!(ra, Int32(v)); push!(rb, Int32(tii))
-                push!(rc, Int32(k * 1024 + tjj))
+                emit!(ROLE_WTILE, v, tii, k * 1024 + tjj, t)
                 j0 = c0 + kb + (tjj - 1) * TILE
                 j0 < w && (wupd_b[nwslots + j0 ÷ 64 + 1] += Int32(1))
                 j0 + TILE > w && (wcb_b[v] += Int32(1))
             end
+            t += _est_tile(kb)
         end
-        push!(role, ROLE_WSIG); push!(ra, Int32(v)); push!(rb, Int32(K)); push!(rc, Int32(0))
+        emit!(ROLE_WSIG, v, K, 0, t)
+        done[v] = t
         nwslots += K
         return nothing
     end
@@ -2579,7 +2605,9 @@ function build_fused_plan(s; ldl::Bool = false, inkernel_wides::Union{Nothing, B
         if plan.group_width[k] > 0
             for q in a:b
                 v = nodes[q]
-                push!(role, ROLE_PANEL_B); push!(ra, Int32(v)); push!(rb, Int32(0)); push!(rc, Int32(0))
+                t = maximum(c -> done[c], view(chl, chp[v]:(chp[v + 1] - 1)); init = 0.0f0)
+                emit!(ROLE_PANEL_B, v, 0, 0, t)
+                done[v] = t + EST_PANEL_B + _est_panel(width_h[v])
             end
             for q in a:b
                 emit_split(nodes[q])
@@ -2592,7 +2620,8 @@ function build_fused_plan(s; ldl::Bool = false, inkernel_wides::Union{Nothing, B
             for q in a:b
                 v = nodes[q]
                 if width_h[v] <= 64
-                    push!(role, ROLE_PANEL_C); push!(ra, Int32(v)); push!(rb, Int32(0)); push!(rc, Int32(0))
+                    emit!(ROLE_PANEL_C, v, 0, 0, ready[v])
+                    done[v] = ready[v] + _est_panel(width_h[v])
                 else
                     push!(gwides, v)
                 end
@@ -2616,6 +2645,13 @@ function build_fused_plan(s; ldl::Bool = false, inkernel_wides::Union{Nothing, B
         end
     end
     push!(segments, (seg_base, length(role) - seg_base, Int[]))
+    # by estimated start, stable: every estimate is positive, so a role stays behind the roles it waits for and
+    # the dispatch order remains topological (the progress condition of the spin loops)
+    for (base, count, _) in segments
+        q = (base + 1):(base + count)
+        o = base .+ sortperm(view(start, q); alg = MergeSort)
+        role[q] = role[o]; ra[q] = ra[o]; rb[q] = rb[o]; rc[q] = rc[o]
+    end
 
     cb2_h = zeros(Int64, ns)
     off = 1
