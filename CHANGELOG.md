@@ -11,7 +11,20 @@ whose Report blocks hold the details and the measurements.
 
 - The fused factorization dispatches its workgroups by their estimated start time instead of front by front, so
   that waiting workgroups hold fewer of the resident slots; the panels and their triangular solves are faster.
-  The factor is unchanged bit for bit.
+  These two leave the factor unchanged bit for bit.
+- The factorization and solve kernels use fused multiply-adds (`muladd`), which lowers the residual of a solve.
+- The backward sweep of the fused solve reads the inverses of the pivot blocks in consecutive rows, and with
+  `solve_workgroup > 64` the regime-A subtrees run in a launch of their own with 64 work items per subtree.
+- `default_tuning` on NVIDIA GPUs: merged wides, 16K subtree budgets, `workgroup = 256`, `solve_workgroup = 256`, and
+  `wide_host_min = 256` (512 on the parts with 1536 threads per multiprocessor). The 2048-thread parts had
+  `wides = :host`, `workgroup = 128`, `solve_workgroup = 128`; the 1536-thread parts 8K budgets, `workgroup = 128`,
+  `solve_workgroup = 64` and no `wide_host_min` (`bench/ARCH-TUNING.md`).
+
+### Fixed
+
+- The fused solve is as accurate as the stock one when a pivot block is ill-conditioned: the backward sweep, which
+  applies the explicit inverses of the pivot blocks, corrects its result once per front. The residual of a solve grew
+  with the condition number of the blocks before.
 
 ## [0.4.1] - 2026-11-17
 

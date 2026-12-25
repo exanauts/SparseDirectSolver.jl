@@ -165,6 +165,21 @@ function topological_dispatch(F)
     return ok
 end
 
+# the defaults of the NVIDIA parts key on the resident threads per multiprocessor
+struct ThreadsBackend <: KernelAbstractions.Backend
+    threads::Int
+end
+SDS.max_threads_per_multiprocessor(b::ThreadsBackend) = b.threads
+
+RUN_SHARED && @testset "default_tuning by threads per multiprocessor" begin
+    for (threads, host_min) in ((2048, 256), (1536, 512))
+        t = SDS.Fused.default_tuning(ThreadsBackend(threads))
+        @test t.wides === :merged
+        @test (t.workgroup, t.solve_workgroup, t.wide_host_min) == (256, 256, host_min)
+        @test t.subtree_budgets == [16384]
+    end
+end
+
 RUN_SHARED && any(b -> b isa CPU, BACKENDS) && @testset "CPU backend: NotSupportedError" begin
     A = laplacian2d(Float64, 8, 8)
     for structure in ("SPD", "S")

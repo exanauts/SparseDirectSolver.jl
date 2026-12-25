@@ -71,8 +71,9 @@ champions. Workload throughout: the 78k-bus ACOPF condensed KKT
    picks the first lever: host-wides share ≥50% ⇒ try merged wides first.
 3. **Wide strategy:** `mseg_ab.jl`. Decision so far follows one attribute:
    `MAX_THREADS_PER_MULTIPROCESSOR < 2048` (sm_86/89, Blackwell workstation)
-   or AMD ⇒ merged wins big (1.6–2.1×); 2048-thread parts (sm_70/80/90) keep
-   host wides (merged costs ~1.5 ms there).
+   or AMD ⇒ merged wins big (1.6–2.1×); 2048-thread parts kept host wides until
+   the in-kernel wide fronts became faster (see "Merged wides on every NVIDIA
+   part" at the end).
 4. **Knob sweep:** `tune_platform.jl` (budgets, sp, amal, cw, rows, flip-check
    of the wide strategy), baseline-interleaved. Expect budgets to be the only
    mover: pick the class whose size ≈ `LDS_per_SM ÷ desired_workgroups`.
@@ -312,3 +313,32 @@ solve, at the edge of the 2% noise for the large ones. `graph_max_n` stays 0 in
 every default: one GPU, no sm_89/AMD numbers, no MadNLP end-to-end run with
 replay, and the gain is within what the T34 ground rules call a marginal win;
 turning it on for sm_90 is an owner decision.
+
+## Merged wides on every NVIDIA part
+
+With the roles dispatched by estimated start and the wide panels updating only the
+trailing triangle, the merged plans are faster than host wides on the 2048-thread
+parts too. Refactorization / solve in ms, Float64, Cholesky, median of 15
+interleaved repetitions after 4 warm-ups, both settings on the same kernels, in a build
+that also had the changes of #209, #210, #211, #214 and #215; "old" is the previous default of the part
+(`:host`, 128, 128, 16K on the first three; `:merged`, 128, 64, 8K on the last two),
+"new" is `:merged`, `workgroup = 256`, `solve_workgroup = 256`, 16K budgets and the
+`wide_host_min` of the column. acopf*N*: the condensed KKT matrix of the reduced
+polar ACOPF of pglib with *N* buses (n = 163560 for 78484), after 20 iterations.
+
+| matrix | widest | GV100 (256) old → new | H200 (256) old → new | B200 (256) old → new | L40S (512) old → new | RTX PRO 6000 (512) old → new |
+|---|---|---|---|---|---|---|
+| acopf2869 | 52 | 1.22/0.27 → 1.05/0.25 | 0.77/0.22 → 0.65/0.21 | 0.81/0.23 → 0.67/0.22 | 0.93/0.21 → 0.87/0.18 | 1.31/0.58 → 1.24/0.57 |
+| acopf9241 | 78 | 1.7/0.39 → 1.62/0.34 | 1.37/0.33 → 1.32/0.29 | 1.5/0.36 → 1.43/0.32 | 1.99/0.4 → 1.85/0.25 | 2.51/0.72 → 2.32/0.58 |
+| acopf30000 | 126 | 4.45/0.68 → 2.74/0.56 | 3.71/0.58 → 2.17/0.49 | 4.0/0.72 → 2.32/0.48 | 3.54/0.66 → 3.39/0.39 | 4.03/1.05 → 3.78/0.68 |
+| acopf78484 | 198 | 14.77/1.82 → 7.41/1.39 | 10.6/1.55 → 4.59/1.11 | 11.21/1.89 → 4.95/1.4 | 8.28/1.89 → 8.08/0.89 | 8.57/2.11 → 8.18/1.12 |
+| lap2d_700 | 700 | 21.92/4.97 → 14.0/4.68 | 14.81/4.11 → 7.26/3.8 | 14.03/5.45 → 6.95/5.04 | 15.58/4.63 → 15.62/3.59 | 16.01/6.05 → 14.63/4.47 |
+| lap3d_30 | 900 | 9.54/2.8 → 6.81/1.91 | 6.4/2.15 → 4.19/1.47 | 6.54/2.08 → 4.54/1.58 | 11.21/2.83 → 10.37/1.25 | 12.59/3.62 → 10.25/1.7 |
+| lap3d_50 | 2500 | out of memory | 42.84/68.58 → 42.07/67.94 | 41.02/74.27 → 39.92/73.73 | 100.2/41.64 → 110.4/40.25 | 89.59/60.75 → 97.89/58.69 |
+
+`wide_host_min = 256` is 30–43% slower than in-kernel wide fronts on lap2d_700 on the
+1536-thread parts, hence 512 there; on lap3d_50 the new settings are 9–10% slower in the
+refactorization on these two parts. 8K budgets are within 2% of 16K or slower. For `"S"` (three of the matrices) the new
+settings are faster on the 2048-thread parts, and in the solve on the others.
+sm_80 (A100) and the 1536-thread sm_86 parts take the defaults of their class
+without a measurement.

@@ -56,10 +56,10 @@ end
     default_tuning(backend) -> SDSTuning
 
 The measured per-architecture defaults — the single place they live.
-2048-threads/SM NVIDIA parts (sm_70/80/90): host wides, 16K budgets, fused-solve
-workgroup 128 (T34, measured on an H200; sm_70/80 not re-measured).
-1536-thread parts (sm_86/89, Blackwell workstation): merged wides, 8K budgets,
-solve workgroup 64 (T34 did not measure them).
+NVIDIA: merged wides, 16K budgets, factorization and fused-solve workgroups of 256. The fronts wider than
+`wide_host_min` go to the vendor's dense factorization: 256 on the 2048-threads/SM parts (sm_70/80/90, sm_100;
+measured on a GV100, an H200 and a B200), 512 on the 1536-thread parts (sm_86/89, Blackwell workstation; measured
+on an L40S and an RTX PRO 6000), whose double-precision vendor factorization is slower.
 AMD (gfx906-measured): merged, 8K, workgroup 256, spin cap 16. A backend
 without a CUDA resident-thread count (`max_threads_per_multiprocessor` returns
 0: AMDGPU, oneAPI, Metal, the CPU backend, anything but CUDA) gets this AMD
@@ -69,8 +69,8 @@ function default_tuning(backend)
     # NVIDIA parts report their resident-thread count through the CUDA extension
     threads = SDS.max_threads_per_multiprocessor(backend)
     if threads > 0
-        return threads < 2048 ? SDSTuning(; wides = :merged, subtree_budgets = [8192]) :
-                                SDSTuning(; wides = :host, solve_workgroup = 128)
+        return SDSTuning(; wides = :merged, workgroup = 256, solve_workgroup = 256,
+                         wide_host_min = threads < 2048 ? 512 : 256)
     end
     return SDSTuning(; wides = :merged, subtree_budgets = [8192], workgroup = 256, spin_cap = 16)
 end
