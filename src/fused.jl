@@ -58,7 +58,7 @@ end
 The measured per-architecture defaults — the single place they live.
 NVIDIA: merged wides, 16K budgets, factorization and fused-solve workgroups of 256. The fronts wider than
 `wide_host_min` go to the vendor's dense factorization: 256 on the 2048-threads/SM parts (sm_70/80/90, sm_100;
-measured on a GV100, an H200 and a B200), 512 on the 1536-thread parts (sm_86/89, Blackwell workstation; measured
+measured on a GV100, an A100, an H200 and a B200), 512 on the 1536-thread parts (sm_86/89, Blackwell workstation; measured
 on an L40S and an RTX PRO 6000), whose double-precision vendor factorization is slower.
 AMD (gfx906-measured): merged, 8K, workgroup 256, spin cap 16. A backend
 without a CUDA resident-thread count (`max_threads_per_multiprocessor` returns
@@ -171,6 +171,7 @@ end
     li = @index(Local, Linear)
     g = @index(Group, Linear)
     t = @localmem TT (MW,)
+    rs = @localmem TT (MW,)
     @inbounds begin
         e = list[first + g - 1]
         a0 = SUB ? Int(subtree_ptr[e]) : 0
@@ -191,13 +192,10 @@ end
             w > MW && continue
             # t = inv(L11) * Y[c0+1 : c0+w]  (pivoted: (Pᵀ y), read through `piv`)
             for kk in li:WGV:w
-                acc = zero(TT)
-                for j in 1:w
-                    acc = muladd(inv11[ip + (j - 1) * w + kk], Y[c0 + _pj(piv, c0, j, pvv)], acc)
-                end
-                t[kk] = acc
+                rs[kk] = Y[c0 + _pj(piv, c0, kk, pvv)]
             end
             @synchronize
+            _fwd_pivot!(t, rs, factor, p0, f, inv11, ip, w, li, Val(WGV))
             for kk in li:WGV:w
                 Y[c0 + kk] = t[kk]
             end
@@ -259,6 +257,34 @@ end
     return nothing
 end
 
+# The inverse X of a pivot block L11 is computed from L11 X = I, up to an error proportional to the condition number of
+# L11, and so are the errors of z = X y and of x = Xᵀ z. Both sweeps therefore correct their result once, by
+# X (y - L11 z) and by Xᵀ (z - L11ᵀ x), which makes the solve as accurate as one by substitution
+
+# out[kk] = z[kk] + sg Σ_{j = 1:kk} A[a0 + (j - 1) lda + kk] x[j] for kk = 1:w: the product with a lower triangle, one
+# row per work item; `z === nothing` is zero, and `out` may be `z` but not `x`. Ends on a barrier
+@inline function _lmul!(out, z, sg, A, a0, lda, x, w, li, ::Val{WGV}) where {WGV}
+    TT = eltype(out)
+    @inbounds for kk in li:WGV:w
+        acc = zero(TT)
+        for j in 1:kk
+            acc = muladd(A[a0 + (j - 1) * lda + kk], x[j], acc)
+        end
+        out[kk] = z === nothing ? acc : z[kk] + sg * acc
+    end
+    @synchronize
+    return nothing
+end
+
+# t = inv(L11) rs with its correction step; overwrites `rs` with the residual rs - L11 t
+@inline function _fwd_pivot!(t, rs, factor, p0, f, inv11, ip, w, li, wgv::Val)
+    TT = eltype(t)
+    _lmul!(t, nothing, one(TT), inv11, ip, w, rs, w, li, wgv)
+    _lmul!(rs, rs, -one(TT), factor, p0, f, t, w, li, wgv)
+    _lmul!(t, t, one(TT), inv11, ip, w, rs, w, li, wgv)
+    return nothing
+end
+
 # out[kk] = z[kk] + sg Σ_{j = kk:w} A[a0 + (kk - 1) lda + j] x[j] for kk = 1:w: the product with the transpose of a lower
 # triangle. BWR work items share a column and read consecutive rows of it (a coalesced load), WGV ÷ BWR columns at a
 # time, their partial sums reduced through `ps`; `z === nothing` is zero. Every work item of the group calls it
@@ -290,20 +316,6 @@ end
         kb0 += nc
     end
     return nothing
-end
-
-# entry kk of z - L11ᵀ x, `col` the offset of column kk of the front. The inverse X of L11 is computed column by column from
-# L11 X = I, so I - L11 X is of the order of the rounding errors, as the forward sweep needs (y - L11 (X y)), but
-# I - X L11 is not when L11 is ill-conditioned, and the backward sweep x = Xᵀ z leaves z - L11ᵀ x = (I - X L11)ᵀ z. The
-# backward sweeps therefore correct x by Xᵀ (z - L11ᵀ x) once
-@inline function _l11t_residual(factor, col, z, x, kk, w)
-    @inbounds begin
-        r = z[kk]
-        for j in kk:w
-            r = muladd(-factor[col + j], x[j], r)
-        end
-        return r
-    end
 end
 
 # ---------------------------------------------------------------------------
@@ -342,7 +354,7 @@ end
                 t[kk] = Y[c0 + kk] - acc
             end
             @synchronize
-            # x = inv(L11)ᵀ t with its correction step, see `_l11t_residual`; pivoted: scattered back through `piv` (the
+            # x = inv(L11)ᵀ t with its correction step; pivoted: scattered back through `piv` (the
             # order before pivoting)
             _ltmul!(x, nothing, one(TT), inv11, ip, w, t, w, ps, li, Val(WGV))
             _ltmul!(rs, t, -one(TT), factor, p0, f, x, w, ps, li, Val(WGV))
@@ -357,7 +369,8 @@ end
 
 # ---------------------------------------------------------------------------
 # blocked inversion (T34): one workgroup per (front, 32-column block J) computes the block
-# column J of inv(L11) by block forward substitution, X_IJ = -inv(L_II) Σ_{K=J}^{I-1} L_IK X_KJ,
+# column J of inv(L11) by block forward substitution, X_IJ = -inv(L_II) Σ_{K=J}^{I-1} L_IK X_KJ
+# with one correction of the product with inv(L_II) (the solves are accurate only with it),
 # with the 32 x 32 diagonal-block inverses formed in local memory (thread c: column c, the
 # arithmetic of invert_l11_kernel!, so a front of width <= 32 gets the same bits). The
 # per-thread serial chain is O(32²) per block instead of O(w²) per column: for the fronts
@@ -454,9 +467,36 @@ const INVWG = 128
                         x = -a
                     end
                     inv11[ip + (c0 + cc - 1) * w + r0 + rr] = x
+                    Xs[q + 1] = x
                 end
             end
             @synchronize                # X_IJ is read back by the next block row
+            if I > J                    # one correction, X_IJ -= inv(L_II) (Σ_K L_IK X_KJ + L_II X_IJ)
+                for q in (li - 1):WGV:(IB * IB - 1)
+                    rr = q % IB + 1
+                    cc = q ÷ IB + 1
+                    if rr <= bi && cc <= bj
+                        a = Ts[q + 1]
+                        for m in 1:rr
+                            a = muladd(Ls[rr + (m - 1) * IB], Xs[m + (cc - 1) * IB], a)
+                        end
+                        Ts[q + 1] = a
+                    end
+                end
+                @synchronize
+                for q in (li - 1):WGV:(IB * IB - 1)
+                    rr = q % IB + 1
+                    cc = q ÷ IB + 1
+                    if rr <= bi && cc <= bj
+                        a = Xs[q + 1]
+                        for m in 1:rr
+                            a = muladd(-Bs[rr + (m - 1) * IB], Ts[m + (cc - 1) * IB], a)
+                        end
+                        inv11[ip + (c0 + cc - 1) * w + r0 + rr] = a
+                    end
+                end
+                @synchronize
+            end
         end
     end
 end
@@ -531,6 +571,7 @@ end
     g = @index(Group, Linear)
     yb = @localmem TT (MW,)
     t = @localmem TT (MW,)
+    rs = @localmem TT (MW,)
     @inbounds if g <= nsub
         e = Int(slist[g])                           # regime-A subtree: serial walk, then signal
         a0 = Int(subtree_ptr[e])
@@ -550,13 +591,10 @@ end
                              relind_ptr, relind, li, Val(WGV))
             end
             for kk in li:WGV:w                      # t = inv(L11) * (Pᵀ y)
-                acc = zero(TT)
-                for j in 1:w
-                    acc = muladd(inv11[ip + (j - 1) * w + kk], Y[c0 + _pj(piv, c0, j, pvv)], acc)
-                end
-                t[kk] = acc
+                rs[kk] = Y[c0 + _pj(piv, c0, kk, pvv)]
             end
             @synchronize
+            _fwd_pivot!(t, rs, factor, p0, f, inv11, ip, w, li, Val(WGV))
             for kk in li:WGV:w
                 Y[c0 + kk] = t[kk]
             end
@@ -623,13 +661,10 @@ end
         end
         @synchronize
         for kk in li:WGV:w                          # t = inv(L11) * y (pivoted: Pᵀ y, yb read through `piv`)
-            acc = zero(TT)
-            for j in 1:w
-                acc = muladd(inv11[ip + (j - 1) * w + kk], yb[_pj(piv, c0, j, pvv)], acc)
-            end
-            t[kk] = acc
+            rs[kk] = yb[_pj(piv, c0, kk, pvv)]
         end
         @synchronize
+        _fwd_pivot!(t, rs, factor, p0, f, inv11, ip, w, li, Val(WGV))
         for kk in li:WGV:w
             Y[c0 + kk] = t[kk]
         end
@@ -722,7 +757,7 @@ end
                 kb0 += WGV ÷ BWR
             end
             _ltmul!(t, nothing, one(TT), inv11, ip, w, t2, w, xb, li, Val(WGV))
-            _ltmul!(rs, t2, -one(TT), factor, p0, f, t, w, xb, li, Val(WGV))  # the correction, see `_l11t_residual`
+            _ltmul!(rs, t2, -one(TT), factor, p0, f, t, w, xb, li, Val(WGV))  # the correction step
             _ltmul!(t, t, one(TT), inv11, ip, w, rs, w, xb, li, Val(WGV))
             for kk in li:WGV:w
                 Y[c0 + _pj(piv, c0, kk, pvv)] = t[kk]  # pivoted: back to the order before pivoting
@@ -798,7 +833,7 @@ end
         end
         @synchronize
         _ltmul!(t, nothing, one(TT), inv11, ip, w, t2, w, xb, li, Val(WGV))
-        _ltmul!(rs, t2, -one(TT), factor, p0, f, t, w, xb, li, Val(WGV))  # the correction, see `_l11t_residual`
+        _ltmul!(rs, t2, -one(TT), factor, p0, f, t, w, xb, li, Val(WGV))  # the correction step
         _ltmul!(t, t, one(TT), inv11, ip, w, rs, w, xb, li, Val(WGV))
         for kk in li:WGV:w
             Y[c0 + _pj(piv, c0, kk, pvv)] = t[kk]      # pivoted: back to the order before pivoting
@@ -835,14 +870,7 @@ end
             yb[kk] = Y[c0 + kk]
         end
         @synchronize
-        for kk in li:WGV:w
-            acc = zero(TT)
-            for j in 1:w
-                acc = muladd(inv11[ip + (j - 1) * w + kk], yb[j], acc)
-            end
-            t[kk] = acc
-        end
-        @synchronize
+        _fwd_pivot!(t, yb, factor, p0, f, inv11, ip, w, li, Val(WGV))
         for kk in li:WGV:w
             Y[c0 + kk] = t[kk]
         end
@@ -911,8 +939,12 @@ end
             t[k2] = acc
         end
         @synchronize
-        for k2 in li:WGV:w                         # the correction step, see `_l11t_residual`
-            tp[k2] = _l11t_residual(factor, p0 + (k2 - 1) * f, t2, t, k2, w)
+        for k2 in li:WGV:w                         # the correction step, z - L11ᵀ x
+            acc = t2[k2]
+            for j in k2:w
+                acc = muladd(-factor[p0 + (k2 - 1) * f + j], t[j], acc)
+            end
+            tp[k2] = acc
         end
         @synchronize
         for k2 in li:WGV:w
@@ -1009,7 +1041,7 @@ function build_fused(s; kstart::Int = 1, wcap::Int = MW, merged::Bool = (kstart 
     return (; i1, i2, flist = _dvec(backend, flist_h), arrived = KA.zeros(backend, Int32, ns),
             arrived_base = _dvec(backend, arrived_base_h), done = KA.zeros(backend, Int32, ns),
             done_base = _dvec(backend, done_base_h), nchild = _dvec(backend, nchild_h),
-            nfused = length(flist_h), slist = _dvec(backend, sub_ids), nsub = length(sub_ids),
+            slist = _dvec(backend, sub_ids), nsub = length(sub_ids),
             nofronts = KA.zeros(backend, Int32, 0))
 end
 
@@ -1042,17 +1074,27 @@ function run_fused!(fz, wg, Yv, s, inv11, inv_ptr, backend, det::Bool = false, p
     end
     _check_solve_workgroup(wg)
     copyto!(fz.arrived, fz.arrived_base)
-    Uv = vec(s.workspace.U)
-    args(fl, nsub) = (Yv, N.factor, inv11, inv_ptr, fl, fz.slist, nsub, S.subtree_ptr, S.subtree_nodes, S.snparent,
-                      fz.arrived, fz.nchild, S.super_ptr, S.rowptr, S.rowval, S.front_ptr, S.front_nrows, S.front_ncols,
-                      Uv, S.child_ptr, S.child_list, S.relind_ptr, S.relind)
-    launch(w, fl, nsub) = fwd2_kernel!(backend, w)(args(fl, nsub)..., Val(w), det ? Val(true) : Val(false), N.piv, pvv;
-                                                   ndrange = w * (length(fl) + nsub))
     if _split_solve(fz, wg)                      # the subtrees signal their parents, then the fronts
-        launch(SUBTREE_WG, fz.nofronts, fz.nsub)
-        launch(wg, fz.flist, 0)
+        _fwd2!(Val(SUBTREE_WG), fz.nofronts, fz.nsub, fz, Yv, s, inv11, inv_ptr, backend, det, pvv)
+        _fwd2!(Val(wg), fz.flist, 0, fz, Yv, s, inv11, inv_ptr, backend, det, pvv)
     else
-        launch(wg, fz.flist, fz.nsub)
+        _fwd2!(Val(wg), fz.flist, fz.nsub, fz, Yv, s, inv11, inv_ptr, backend, det, pvv)
+    end
+    return nothing
+end
+
+# one launch of the forward sweep with workgroups of W work items over the fronts `fl` and the first `nsub` subtrees:
+# W is static here, so that the launch itself is statically dispatched
+function _fwd2!(wgv::Val{W}, fl, nsub, fz, Yv, s, inv11, inv_ptr, backend, det::Bool, pvv::Val) where {W}
+    S, N = s.symbolic, s.numeric
+    k = fwd2_kernel!(backend, W)
+    args = (Yv, N.factor, inv11, inv_ptr, fl, fz.slist, nsub, S.subtree_ptr, S.subtree_nodes, S.snparent, fz.arrived,
+            fz.nchild, S.super_ptr, S.rowptr, S.rowval, S.front_ptr, S.front_nrows, S.front_ncols, vec(s.workspace.U),
+            S.child_ptr, S.child_list, S.relind_ptr, S.relind)
+    if det
+        k(args..., wgv, Val(true), N.piv, pvv; ndrange = W * (length(fl) + nsub))
+    else
+        k(args..., wgv, Val(false), N.piv, pvv; ndrange = W * (length(fl) + nsub))
     end
     return nothing
 end
@@ -1074,16 +1116,21 @@ function run_fused_bwd!(fz, wg, Yv, s, inv11, inv_ptr, backend, pvv::Val = Val(f
     end
     _check_solve_workgroup(wg)
     copyto!(fz.done, fz.done_base)
-    launch(w, fl, nsub) = bwd2_kernel!(backend, w)(Yv, N.factor, inv11, inv_ptr, fl, fz.slist, nsub, S.subtree_ptr,
-                                                   S.subtree_nodes, S.snparent, fz.done, S.super_ptr, S.rowptr, S.rowval,
-                                                   S.front_ptr, S.front_nrows, S.front_ncols, Val(w), N.piv, pvv;
-                                                   ndrange = w * (length(fl) + nsub))
     if _split_solve(fz, wg)                      # the subtrees find the counters of their parents set
-        launch(wg, fz.flist, 0)
-        launch(SUBTREE_WG, fz.nofronts, fz.nsub)
+        _bwd2!(Val(wg), fz.flist, 0, fz, Yv, s, inv11, inv_ptr, backend, pvv)
+        _bwd2!(Val(SUBTREE_WG), fz.nofronts, fz.nsub, fz, Yv, s, inv11, inv_ptr, backend, pvv)
     else
-        launch(wg, fz.flist, fz.nsub)
+        _bwd2!(Val(wg), fz.flist, fz.nsub, fz, Yv, s, inv11, inv_ptr, backend, pvv)
     end
+    return nothing
+end
+
+# the backward counterpart of `_fwd2!`
+function _bwd2!(wgv::Val{W}, fl, nsub, fz, Yv, s, inv11, inv_ptr, backend, pvv::Val) where {W}
+    S, N = s.symbolic, s.numeric
+    bwd2_kernel!(backend, W)(Yv, N.factor, inv11, inv_ptr, fl, fz.slist, nsub, S.subtree_ptr, S.subtree_nodes, S.snparent,
+                             fz.done, S.super_ptr, S.rowptr, S.rowval, S.front_ptr, S.front_nrows, S.front_ncols, wgv,
+                             N.piv, pvv; ndrange = W * (length(fl) + nsub))
     return nothing
 end
 
@@ -2668,6 +2715,8 @@ function build_fused_plan(s; ldl::Bool = false, inkernel_wides::Union{Nothing, B
     # and subtract with plain stores (before: atomic subtractions of every panel in arrival order)
     wcbase_h = zeros(Int32, ns)
     nwcells = 0
+    # Cholesky: a front too tall for the tile encoding of `emit_wide` goes to the host path as well
+    in_kernel(v) = width_h[v] <= host_min && (ldl || cld(rows_h[v] - 64, TILE) <= 1023)
     emit_wide(v) = begin
         f = rows_h[v]; w = width_h[v]
         K = cld(w, 64)
@@ -2743,8 +2792,8 @@ function build_fused_plan(s; ldl::Bool = false, inkernel_wides::Union{Nothing, B
                 if inkernel_wides
                     # per-front strategy (T34): a front wider than `host_min` stays on the host
                     # vendor path at a segment boundary, the others are factored in-kernel
-                    foreach(emit_wide, filter(v -> width_h[v] <= host_min, gwides))
-                    gwides = filter(v -> width_h[v] > host_min, gwides)
+                    foreach(emit_wide, filter(in_kernel, gwides))
+                    gwides = filter(!in_kernel, gwides)
                 end
                 if !(inkernel_wides && merge_segments) || !isempty(gwides)   # merged: one launch, no split
                     push!(segments, (seg_base, length(role) - seg_base, gwides))

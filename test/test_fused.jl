@@ -138,13 +138,15 @@ fused_indefinite_generators(::Type{T}) where {T} = (
 
 # whether the fused plan dispatches every role behind the roles it waits for (a waiting role holds its workgroup
 # slot, so the spin loops may never end otherwise): in each front the extend-adds, then the panel, its TRSMs and its
-# tiles (per 64-column panel of a wide front, the signal last), and each front's panel behind all roles of its children
+# tiles (per 64-column panel of a wide front, the signal last), each extend-add behind all roles of the
+# children in its list, and each front's panel behind all roles of its children
 function topological_dispatch(F)
     SF = SDS.Fused
     fp = F.fp
     role, ra, rb, rc = Array(fp.role), Array(fp.ra), Array(fp.rb), Array(fp.rc)
     parent = Array(F.inner.symbolic.snparent)
     first_panel = Dict{Int, Int}()
+    pl_c = Array(fp.pl_c)
     last_role = Dict{Int, Int}()
     stage = Dict{Int, Tuple{Int, Int}}()                       # front => (64-column panel, stage) reached
     ok = true
@@ -155,12 +157,15 @@ function topological_dispatch(F)
               r == SF.ROLE_WTRSM ? (Int(rc[i]), 2) : r == SF.ROLE_WTILE ? (Int(rc[i]) ÷ 1024, 3) : (typemax(Int), 0)
         ok &= key >= get(stage, v, (0, 0))
         stage[v] = key
-        key == (1, 1) && (first_panel[v] = i)
+        r == SF.ROLE_EA || get!(first_panel, v, i)
         last_role[v] = i
     end
     for (c, i) in last_role
         p = Int(parent[c])
         haskey(first_panel, p) && (ok &= i < first_panel[p])
+    end
+    for i in eachindex(role)
+        role[i] == SF.ROLE_EA && (ok &= all(c -> get(last_role, Int(c), 0) < i, view(pl_c, rb[i]:(rb[i] + rc[i] - 1))))
     end
     return ok
 end
@@ -232,27 +237,31 @@ end
         @test occursin("FusedSolver{$T, Int32}", sprint(show, F))
     end
 
-    # the solve applies the explicit inverses of the pivot blocks: without the correction step of the backward sweep
-    # its residual grows with the condition number of a block (to 1e4 times that of the DirectSolver here)
+    # the solve applies the explicit inverses of the pivot blocks: without the correction steps of the two sweeps and of
+    # the inversion its residual grows with the condition number of a block. The right-hand sides A x need the
+    # forward correction, the random ones (large solutions) the backward one
     @testset "ill-conditioned pivot blocks, \"$structure\" ($label): $T" for T in eltypes_among((Float32, Float64)),
                                                                               structure in ("SPD", "S"),
-                                                                              (label, m) in (("one front", 0), ("chain", 12))
-        smooth(n) = T[exp(-abs2(i - j) / n) for i in 1:n, j in 1:n] + (T === Float64 ? T(1e-12) : T(1e-4)) * I
-        A = m == 0 ? sparse(smooth(60)) :
-            kron(spdiagm(-1 => fill(T(-0.5), m - 1), 0 => fill(T(2), m), 1 => fill(T(-0.5), m - 1)), sparse(smooth(24)))
+                                                                              (label, w, m, coupling) in (("one front of 60", 60, 1, :chain),
+                                                                                                          ("one front of 200", 200, 1, :chain),
+                                                                                                          ("chain of 24", 24, 12, :chain),
+                                                                                                          ("chain of 200", 200, 5, :chain),
+                                                                                                          ("subtrees", 16, 40, :arrow))
+        A = gaussian_blocks(T, w, m; coupling)
         n = size(A, 1)
-        Ad = fused_matrix(backend, A)
-        F = FusedSolver(Ad, structure, 'L')
+        # the diagonal blocks as regime-A subtrees, without the flop limit of a small matrix; with the split launch
+        tuning = label == "subtrees" ? SDS.Fused.SDSTuning(; wides = :merged, subtree_parallelism = 0, solve_workgroup = 128) :
+                 SDS.Fused.default_tuning(backend)
+        F = FusedSolver(fused_matrix(backend, A), structure, 'L'; tuning)
         setparam!(F, "user_perm", collect(Int32, 1:n))
         analyze!(F)
+        label == "subtrees" && @test length(F.inner.symbolic.subtree_ptr) > 1
         factorize!(F)
         @test getparam(F, "info") == 0
         A64 = SparseMatrixCSC{Float64, Int}(A)
-        bwderr(x, b) = norm(b - A64 * Float64.(to_host(x))) / (opnorm(A64, 1) * norm(to_host(x)))
         Random.seed!(666)
-        for _ in 1:3
-            b = rand(T, n)
-            @test bwderr(F \ to_device(backend, b), b) <= 4 * eps(T)
+        for b in (T.(A64 * ones(n)), T.(A64 * randn(n)), rand(T, n))
+            @test backward_error(A64, to_host(F \ to_device(backend, b)), b) <= 4 * eps(T)
         end
     end
 

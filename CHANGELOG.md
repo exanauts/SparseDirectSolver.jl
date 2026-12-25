@@ -11,7 +11,6 @@ whose Report blocks hold the details and the measurements.
 
 - The fused factorization dispatches its workgroups by their estimated start time instead of front by front, so
   that waiting workgroups hold fewer of the resident slots; the panels and their triangular solves are faster.
-  These two leave the factor unchanged bit for bit.
 - The factorization and solve kernels use fused multiply-adds (`muladd`), which lowers the residual of a solve.
 - The backward sweep of the fused solve reads the inverses of the pivot blocks in consecutive rows, and with
   `solve_workgroup > 64` the regime-A subtrees run in a launch of their own with 64 work items per subtree.
@@ -22,9 +21,11 @@ whose Report blocks hold the details and the measurements.
 
 ### Fixed
 
-- The fused solve is as accurate as the stock one when a pivot block is ill-conditioned: the backward sweep, which
-  applies the explicit inverses of the pivot blocks, corrects its result once per front. The residual of a solve grew
-  with the condition number of the blocks before.
+- The fused solve is as accurate as the stock one when a pivot block is ill-conditioned: the sweeps, which apply the
+  explicit inverses of the pivot blocks, correct their result once per front, and the inversion corrects each of its
+  32×32 blocks below the diagonal once. The residual of a solve grew with the condition number of the blocks before.
+- A merged Cholesky plan factors a front with more than `1023 · 32` rows below its first panel on the vendor path; it
+  raised `NotSupportedError`.
 
 ## [0.4.1] - 2026-11-17
 

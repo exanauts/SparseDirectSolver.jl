@@ -181,7 +181,8 @@ end
                 a, b = _tri_decode(q, r)
                 i = j + a
                 k = j + b
-                buf[lf + _packed(i, k, f)] = muladd(-buf[lf + _packed(i, j, f)], conj(buf[lf + _packed(k, j, f)]), buf[lf + _packed(i, k, f)])
+                buf[lf + _packed(i, k, f)] = muladd(-buf[lf + _packed(i, j, f)], conj(buf[lf + _packed(k, j, f)]),
+                                                    buf[lf + _packed(i, k, f)])
             end
         end
     end

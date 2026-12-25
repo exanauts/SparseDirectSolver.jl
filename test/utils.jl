@@ -100,6 +100,14 @@ Relative residual `‖b - A x‖ / max(‖b‖, 1)`.
 relres(A, x, b) = norm(b - A * x) / max(norm(b), one(real(eltype(b))))
 
 """
+    backward_error(A, x, b)
+
+Normwise backward error `‖b - A x‖ / (‖A‖₁ ‖x‖ + ‖b‖)`, evaluated in the
+element type of `A`.
+"""
+backward_error(A, x, b) = (y = eltype(A).(x); norm(b - A * y) / (opnorm(A, 1) * norm(y) + norm(b)))
+
+"""
     spd_structure(T)
 
 `"SPD"` for real `T`, `"HPD"` for complex `T`.

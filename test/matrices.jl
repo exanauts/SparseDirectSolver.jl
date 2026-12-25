@@ -409,6 +409,24 @@ function batch_members(A::SparseMatrixCSC{T}, nb::Integer; rng::AbstractRNG = Ra
     return members
 end
 
+"""
+    gaussian_blocks(T, w, m; coupling = :chain)
+
+SPD matrix of `m` diagonal blocks of size `w`, each twice the Gaussian kernel
+`exp(-(i-j)²/w)` plus a small multiple of the identity, whose Cholesky factor
+is ill-conditioned. `coupling = :chain` couples each block to the next one,
+`:arrow` every block to the last one.
+"""
+function gaussian_blocks(::Type{T}, w::Integer, m::Integer; coupling::Symbol = :chain) where {T}
+    B = T[exp(-abs2(i - j) / w) for i in 1:w, j in 1:w] + (T === Float64 ? T(1e-12) : T(1e-4)) * I
+    C = spdiagm(0 => fill(T(2), m))
+    for k in 1:(m - 1)
+        j = coupling === :chain ? k + 1 : m
+        C[k, j] = C[j, k] = coupling === :chain ? T(-0.5) : T(-1 / sqrt(m))
+    end
+    return kron(C, sparse(B))
+end
+
 # ---------------------------------------------------------------------------
 # dense generators (T03)
 
