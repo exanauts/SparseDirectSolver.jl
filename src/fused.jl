@@ -259,6 +259,20 @@ end
     return nothing
 end
 
+# entry kk of z - L11ᵀ x, `col` the offset of column kk of the front. The inverse X of L11 is computed column by column from
+# L11 X = I, so I - L11 X is of the order of the rounding errors, as the forward sweep needs (y - L11 (X y)), but
+# I - X L11 is not when L11 is ill-conditioned, and the backward sweep x = Xᵀ z leaves z - L11ᵀ x = (I - X L11)ᵀ z. The
+# backward sweeps therefore correct x by Xᵀ (z - L11ᵀ x) once
+@inline function _l11t_residual(factor, col, z, x, kk, w)
+    @inbounds begin
+        r = z[kk]
+        for j in kk:w
+            r = muladd(-factor[col + j], x[j], r)
+        end
+        return r
+    end
+end
+
 # ---------------------------------------------------------------------------
 # backward: gather from finished ancestors, then x = inv(L11)ᵀ z per front
 @kernel function bwd1_kernel!(Y, @Const(factor), @Const(inv11), @Const(inv_ptr), @Const(list), first, count,
@@ -269,6 +283,8 @@ end
     li = @index(Local, Linear)
     g = @index(Group, Linear)
     t = @localmem TT (MW,)
+    x = @localmem TT (MW,)
+    rs = @localmem TT (MW,)
     @inbounds begin
         e = list[first + g - 1]
         a0 = SUB ? Int(subtree_ptr[e]) : 0
@@ -297,8 +313,21 @@ end
             for kk in li:WGV:w
                 acc = zero(TT)
                 cb = ip + (kk - 1) * w
-                for j in 1:w
+                for j in kk:w
                     acc = muladd(inv11[cb + j], t[j], acc)
+                end
+                x[kk] = acc
+            end
+            @synchronize
+            for kk in li:WGV:w                      # the correction step, see `_l11t_residual`
+                rs[kk] = _l11t_residual(factor, p0 + (kk - 1) * f, t, x, kk, w)
+            end
+            @synchronize
+            for kk in li:WGV:w
+                acc = x[kk]
+                cb = ip + (kk - 1) * w
+                for j in kk:w
+                    acc = muladd(inv11[cb + j], rs[j], acc)
                 end
                 Y[c0 + _pj(piv, c0, kk, pvv)] = acc
             end
@@ -619,6 +648,7 @@ end
     xb = @localmem TT (WGV,)
     t = @localmem TT (MW,)
     t2 = @localmem TT (MW,)
+    rs = @localmem TT (MW,)
     @inbounds if g > length(flist)
         e = Int(slist[g - length(flist)])          # regime-A subtree: wait for the root's parent, walk down
         a0 = Int(subtree_ptr[e])
@@ -660,8 +690,21 @@ end
             for kk in li:WGV:w
                 acc = zero(TT)
                 cb = ip + (kk - 1) * w
-                for j in 1:w
+                for j in kk:w
                     acc = muladd(inv11[cb + j], t2[j], acc)
+                end
+                t[kk] = acc
+            end
+            @synchronize
+            for kk in li:WGV:w                      # the correction step, see `_l11t_residual`
+                rs[kk] = _l11t_residual(factor, p0 + (kk - 1) * f, t2, t, kk, w)
+            end
+            @synchronize
+            for kk in li:WGV:w
+                acc = t[kk]
+                cb = ip + (kk - 1) * w
+                for j in kk:w
+                    acc = muladd(inv11[cb + j], rs[j], acc)
                 end
                 Y[c0 + _pj(piv, c0, kk, pvv)] = acc  # pivoted: back to the order before pivoting
             end
@@ -738,8 +781,21 @@ end
         for kk in li:WGV:w
             acc = zero(TT)
             cb = ip + (kk - 1) * w
-            for j in 1:w
+            for j in kk:w
                 acc = muladd(inv11[cb + j], t2[j], acc)
+            end
+            t[kk] = acc
+        end
+        @synchronize
+        for kk in li:WGV:w                          # the correction step, see `_l11t_residual`
+            rs[kk] = _l11t_residual(factor, p0 + (kk - 1) * f, t2, t, kk, w)
+        end
+        @synchronize
+        for kk in li:WGV:w
+            acc = t[kk]
+            cb = ip + (kk - 1) * w
+            for j in kk:w
+                acc = muladd(inv11[cb + j], rs[j], acc)
             end
             Y[c0 + _pj(piv, c0, kk, pvv)] = acc      # pivoted: back to the order before pivoting
         end
@@ -851,8 +907,17 @@ end
             t[k2] = acc
         end
         @synchronize
+        for k2 in li:WGV:w                         # the correction step, see `_l11t_residual`
+            tp[k2] = _l11t_residual(factor, p0 + (k2 - 1) * f, t2, t, k2, w)
+        end
+        @synchronize
         for k2 in li:WGV:w
-            Y[c0 + k2] = t[k2]
+            acc = t[k2]
+            cb = ip + (k2 - 1) * w
+            for j in k2:w
+                acc = muladd(inv11[cb + j], tp[j], acc)
+            end
+            Y[c0 + k2] = acc
         end
         @synchronize
     end

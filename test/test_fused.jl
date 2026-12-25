@@ -217,6 +217,30 @@ end
         @test occursin("FusedSolver{$T, Int32}", sprint(show, F))
     end
 
+    # the solve applies the explicit inverses of the pivot blocks: without the correction step of the backward sweep
+    # its residual grows with the condition number of a block (to 1e4 times that of the DirectSolver here)
+    @testset "ill-conditioned pivot blocks, \"$structure\" ($label): $T" for T in eltypes_among((Float32, Float64)),
+                                                                              structure in ("SPD", "S"),
+                                                                              (label, m) in (("one front", 0), ("chain", 12))
+        smooth(n) = T[exp(-abs2(i - j) / n) for i in 1:n, j in 1:n] + (T === Float64 ? T(1e-12) : T(1e-4)) * I
+        A = m == 0 ? sparse(smooth(60)) :
+            kron(spdiagm(-1 => fill(T(-0.5), m - 1), 0 => fill(T(2), m), 1 => fill(T(-0.5), m - 1)), sparse(smooth(24)))
+        n = size(A, 1)
+        Ad = fused_matrix(backend, A)
+        F = FusedSolver(Ad, structure, 'L')
+        setparam!(F, "user_perm", collect(Int32, 1:n))
+        analyze!(F)
+        factorize!(F)
+        @test getparam(F, "info") == 0
+        A64 = SparseMatrixCSC{Float64, Int}(A)
+        bwderr(x, b) = norm(b - A64 * Float64.(to_host(x))) / (opnorm(A64, 1) * norm(to_host(x)))
+        Random.seed!(666)
+        for _ in 1:3
+            b = rand(T, n)
+            @test bwderr(F \ to_device(backend, b), b) <= 4 * eps(T)
+        end
+    end
+
     @testset "\"SPD\", Int64 indices: $T" for T in eltypes_among((Float32, Float64))
         Random.seed!(666)
         A = laplacian3d(T, 10, 10, 10)
