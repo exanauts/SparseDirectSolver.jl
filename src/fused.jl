@@ -94,7 +94,7 @@ const WG = 32
 const MW = 256  # max front width on the inverse path
 const WGF = 128 # default workgroup size; the fused kernel takes it per plan (fp.wgf)
 const CHWG = 1024 # workgroup size of the chain kernels
-const BWR = 8     # work items per column in the gather of bwd2_kernel! (coalesced rows)
+const BWR = 8     # work items per column in the transposed products of the backward sweeps (coalesced rows)
 const NSTRIP = 4  # strip parallelism of the chain kernels
 
 # ---------------------------------------------------------------------------
@@ -259,6 +259,39 @@ end
     return nothing
 end
 
+# out[kk] = z[kk] + sg Σ_{j = kk:w} A[a0 + (kk - 1) lda + j] x[j] for kk = 1:w: the product with the transpose of a lower
+# triangle. BWR work items share a column and read consecutive rows of it (a coalesced load), WGV ÷ BWR columns at a
+# time, their partial sums reduced through `ps`; `z === nothing` is zero. Every work item of the group calls it
+@inline function _ltmul!(out, z, sg, A, a0, lda, x, w, ps, li, ::Val{WGV}) where {WGV}
+    TT = eltype(out)
+    lane = (li - 1) % BWR
+    slot = (li - 1) ÷ BWR + 1
+    nc = WGV ÷ BWR
+    kb0 = 0
+    @inbounds while kb0 < w
+        kk = kb0 + slot
+        acc = zero(TT)
+        if kk <= w
+            col = a0 + (kk - 1) * lda
+            for j in (kk + lane):BWR:w
+                acc = muladd(A[col + j], x[j], acc)
+            end
+        end
+        ps[li] = acc
+        @synchronize
+        if li <= nc && kb0 + li <= w
+            a = zero(TT)
+            for r in 1:BWR
+                a += ps[(li - 1) * BWR + r]
+            end
+            out[kb0 + li] = z === nothing ? a : z[kb0 + li] + sg * a
+        end
+        @synchronize
+        kb0 += nc
+    end
+    return nothing
+end
+
 # entry kk of z - L11ᵀ x, `col` the offset of column kk of the front. The inverse X of L11 is computed column by column from
 # L11 X = I, so I - L11 X is of the order of the rounding errors, as the forward sweep needs (y - L11 (X y)), but
 # I - X L11 is not when L11 is ill-conditioned, and the backward sweep x = Xᵀ z leaves z - L11ᵀ x = (I - X L11)ᵀ z. The
@@ -285,6 +318,7 @@ end
     t = @localmem TT (MW,)
     x = @localmem TT (MW,)
     rs = @localmem TT (MW,)
+    ps = @localmem TT (WGV,)
     @inbounds begin
         e = list[first + g - 1]
         a0 = SUB ? Int(subtree_ptr[e]) : 0
@@ -308,28 +342,13 @@ end
                 t[kk] = Y[c0 + kk] - acc
             end
             @synchronize
-            # x = inv(L11)ᵀ t  (inv col-major: invᵀ[k, j] = inv11[(k-1)w + j], contiguous in j);
-            # pivoted: scattered back through `piv` (the order before pivoting)
+            # x = inv(L11)ᵀ t with its correction step, see `_l11t_residual`; pivoted: scattered back through `piv` (the
+            # order before pivoting)
+            _ltmul!(x, nothing, one(TT), inv11, ip, w, t, w, ps, li, Val(WGV))
+            _ltmul!(rs, t, -one(TT), factor, p0, f, x, w, ps, li, Val(WGV))
+            _ltmul!(x, x, one(TT), inv11, ip, w, rs, w, ps, li, Val(WGV))
             for kk in li:WGV:w
-                acc = zero(TT)
-                cb = ip + (kk - 1) * w
-                for j in kk:w
-                    acc = muladd(inv11[cb + j], t[j], acc)
-                end
-                x[kk] = acc
-            end
-            @synchronize
-            for kk in li:WGV:w                      # the correction step, see `_l11t_residual`
-                rs[kk] = _l11t_residual(factor, p0 + (kk - 1) * f, t, x, kk, w)
-            end
-            @synchronize
-            for kk in li:WGV:w
-                acc = x[kk]
-                cb = ip + (kk - 1) * w
-                for j in kk:w
-                    acc = muladd(inv11[cb + j], rs[j], acc)
-                end
-                Y[c0 + _pj(piv, c0, kk, pvv)] = acc
+                Y[c0 + _pj(piv, c0, kk, pvv)] = x[kk]
             end
             @synchronize
         end
@@ -678,35 +697,35 @@ end
             rp = Int(rowptr[v]) - 1
             c0 = Int(super_ptr[v]) - 1
             ip = Int(inv_ptr[v]) - 1
-            for kk in li:WGV:w
+            lane = (li - 1) % BWR + 1               # BWR work items share a column, as in the fronts below
+            slot = (li - 1) ÷ BWR + 1
+            kb0 = 0
+            while kb0 < w
+                kk = kb0 + slot
                 acc = zero(TT)
-                col = p0 + (kk - 1) * f
-                for i in (w + 1):f
-                    acc = muladd(factor[col + i], Y[Int(rowval[rp + i])], acc)
+                if kk <= w
+                    col = p0 + (kk - 1) * f
+                    for i in (w + lane):BWR:f
+                        acc = muladd(factor[col + i], Y[Int(rowval[rp + i])], acc)
+                    end
                 end
-                t2[kk] = Y[c0 + kk] - acc
+                t[li] = acc
+                @synchronize
+                if li <= WGV ÷ BWR && kb0 + li <= w
+                    a = Y[c0 + kb0 + li]
+                    for r in 1:BWR
+                        a -= t[(li - 1) * BWR + r]
+                    end
+                    t2[kb0 + li] = a
+                end
+                @synchronize
+                kb0 += WGV ÷ BWR
             end
-            @synchronize
+            _ltmul!(t, nothing, one(TT), inv11, ip, w, t2, w, xb, li, Val(WGV))
+            _ltmul!(rs, t2, -one(TT), factor, p0, f, t, w, xb, li, Val(WGV))  # the correction, see `_l11t_residual`
+            _ltmul!(t, t, one(TT), inv11, ip, w, rs, w, xb, li, Val(WGV))
             for kk in li:WGV:w
-                acc = zero(TT)
-                cb = ip + (kk - 1) * w
-                for j in kk:w
-                    acc = muladd(inv11[cb + j], t2[j], acc)
-                end
-                t[kk] = acc
-            end
-            @synchronize
-            for kk in li:WGV:w                      # the correction step, see `_l11t_residual`
-                rs[kk] = _l11t_residual(factor, p0 + (kk - 1) * f, t2, t, kk, w)
-            end
-            @synchronize
-            for kk in li:WGV:w
-                acc = t[kk]
-                cb = ip + (kk - 1) * w
-                for j in kk:w
-                    acc = muladd(inv11[cb + j], rs[j], acc)
-                end
-                Y[c0 + _pj(piv, c0, kk, pvv)] = acc  # pivoted: back to the order before pivoting
+                Y[c0 + _pj(piv, c0, kk, pvv)] = t[kk]  # pivoted: back to the order before pivoting
             end
             @synchronize
         end
@@ -778,26 +797,11 @@ end
             t2[kk] = Y[c0 + kk] - t[kk]
         end
         @synchronize
+        _ltmul!(t, nothing, one(TT), inv11, ip, w, t2, w, xb, li, Val(WGV))
+        _ltmul!(rs, t2, -one(TT), factor, p0, f, t, w, xb, li, Val(WGV))  # the correction, see `_l11t_residual`
+        _ltmul!(t, t, one(TT), inv11, ip, w, rs, w, xb, li, Val(WGV))
         for kk in li:WGV:w
-            acc = zero(TT)
-            cb = ip + (kk - 1) * w
-            for j in kk:w
-                acc = muladd(inv11[cb + j], t2[j], acc)
-            end
-            t[kk] = acc
-        end
-        @synchronize
-        for kk in li:WGV:w                          # the correction step, see `_l11t_residual`
-            rs[kk] = _l11t_residual(factor, p0 + (kk - 1) * f, t2, t, kk, w)
-        end
-        @synchronize
-        for kk in li:WGV:w
-            acc = t[kk]
-            cb = ip + (kk - 1) * w
-            for j in kk:w
-                acc = muladd(inv11[cb + j], rs[j], acc)
-            end
-            Y[c0 + _pj(piv, c0, kk, pvv)] = acc      # pivoted: back to the order before pivoting
+            Y[c0 + _pj(piv, c0, kk, pvv)] = t[kk]      # pivoted: back to the order before pivoting
         end
         @synchronize
         if li == 1
@@ -1005,7 +1009,8 @@ function build_fused(s; kstart::Int = 1, wcap::Int = MW, merged::Bool = (kstart 
     return (; i1, i2, flist = _dvec(backend, flist_h), arrived = KA.zeros(backend, Int32, ns),
             arrived_base = _dvec(backend, arrived_base_h), done = KA.zeros(backend, Int32, ns),
             done_base = _dvec(backend, done_base_h), nchild = _dvec(backend, nchild_h),
-            nfused = length(flist_h), slist = _dvec(backend, sub_ids), nsub = length(sub_ids))
+            nfused = length(flist_h), slist = _dvec(backend, sub_ids), nsub = length(sub_ids),
+            nofronts = KA.zeros(backend, Int32, 0))
 end
 
 # the dependency-counter sweeps take a workgroup of 32..512 work items, a multiple of 32
@@ -1016,6 +1021,11 @@ end
 # and returns before this check
 _check_solve_workgroup(wg) = (32 <= wg <= MW && wg % 32 == 0) ||
     throw(SDS.InvalidValueError("fused solve: workgroup size $wg; expected a multiple of 32 in 32:$MW"))
+
+# The regime-A subtrees are narrow and many, the fronts above them few and wide: with a workgroup larger than SUBTREE_WG
+# the subtrees run in a launch of their own with SUBTREE_WG work items per subtree, which keeps more of them resident
+const SUBTREE_WG = 64
+_split_solve(fz, wg) = wg > SUBTREE_WG && fz.nsub > 0
 
 # one fused segment, forward sweep: `wg > 512` runs the single-workgroup chain kernel,
 # otherwise the dependency-counter sweep with workgroups of `wg` work items (`det`: the deterministic
@@ -1033,14 +1043,16 @@ function run_fused!(fz, wg, Yv, s, inv11, inv_ptr, backend, det::Bool = false, p
     _check_solve_workgroup(wg)
     copyto!(fz.arrived, fz.arrived_base)
     Uv = vec(s.workspace.U)
-    k = fwd2_kernel!(backend, wg)
-    args = (Yv, N.factor, inv11, inv_ptr, fz.flist, fz.slist, fz.nsub, S.subtree_ptr, S.subtree_nodes, S.snparent,
-            fz.arrived, fz.nchild, S.super_ptr, S.rowptr, S.rowval, S.front_ptr, S.front_nrows, S.front_ncols, Uv,
-            S.child_ptr, S.child_list, S.relind_ptr, S.relind)
-    if det
-        k(args..., Val(wg), Val(true), N.piv, pvv; ndrange = wg * (fz.nfused + fz.nsub))
+    args(fl, nsub) = (Yv, N.factor, inv11, inv_ptr, fl, fz.slist, nsub, S.subtree_ptr, S.subtree_nodes, S.snparent,
+                      fz.arrived, fz.nchild, S.super_ptr, S.rowptr, S.rowval, S.front_ptr, S.front_nrows, S.front_ncols,
+                      Uv, S.child_ptr, S.child_list, S.relind_ptr, S.relind)
+    launch(w, fl, nsub) = fwd2_kernel!(backend, w)(args(fl, nsub)..., Val(w), det ? Val(true) : Val(false), N.piv, pvv;
+                                                   ndrange = w * (length(fl) + nsub))
+    if _split_solve(fz, wg)                      # the subtrees signal their parents, then the fronts
+        launch(SUBTREE_WG, fz.nofronts, fz.nsub)
+        launch(wg, fz.flist, 0)
     else
-        k(args..., Val(wg), Val(false), N.piv, pvv; ndrange = wg * (fz.nfused + fz.nsub))
+        launch(wg, fz.flist, fz.nsub)
     end
     return nothing
 end
@@ -1062,10 +1074,16 @@ function run_fused_bwd!(fz, wg, Yv, s, inv11, inv_ptr, backend, pvv::Val = Val(f
     end
     _check_solve_workgroup(wg)
     copyto!(fz.done, fz.done_base)
-    bwd2_kernel!(backend, wg)(Yv, N.factor, inv11, inv_ptr, fz.flist, fz.slist, fz.nsub, S.subtree_ptr,
-                              S.subtree_nodes, S.snparent, fz.done,
-                              S.super_ptr, S.rowptr, S.rowval, S.front_ptr, S.front_nrows, S.front_ncols,
-                              Val(wg), N.piv, pvv; ndrange = wg * (fz.nfused + fz.nsub))
+    launch(w, fl, nsub) = bwd2_kernel!(backend, w)(Yv, N.factor, inv11, inv_ptr, fl, fz.slist, nsub, S.subtree_ptr,
+                                                   S.subtree_nodes, S.snparent, fz.done, S.super_ptr, S.rowptr, S.rowval,
+                                                   S.front_ptr, S.front_nrows, S.front_ncols, Val(w), N.piv, pvv;
+                                                   ndrange = w * (length(fl) + nsub))
+    if _split_solve(fz, wg)                      # the subtrees find the counters of their parents set
+        launch(wg, fz.flist, 0)
+        launch(SUBTREE_WG, fz.nofronts, fz.nsub)
+    else
+        launch(wg, fz.flist, fz.nsub)
+    end
     return nothing
 end
 
