@@ -119,7 +119,7 @@ const NSTRIP = 4  # strip parallelism of the chain kernels
             for k in j:w
                 acc = k == j ? one(eltype(inv11)) : zero(eltype(inv11))
                 for m in j:(k - 1)
-                    acc -= factor[p0 + (m - 1) * f + k] * inv11[cb + m]
+                    acc = muladd(-factor[p0 + (m - 1) * f + k], inv11[cb + m], acc)
                 end
                 inv11[cb + k] = acc / factor[p0 + (k - 1) * f + k]
             end
@@ -193,7 +193,7 @@ end
             for kk in li:WGV:w
                 acc = zero(TT)
                 for j in 1:w
-                    acc += inv11[ip + (j - 1) * w + kk] * Y[c0 + _pj(piv, c0, j, pvv)]
+                    acc = muladd(inv11[ip + (j - 1) * w + kk], Y[c0 + _pj(piv, c0, j, pvv)], acc)
                 end
                 t[kk] = acc
             end
@@ -205,7 +205,7 @@ end
             for i in (w + li):WGV:f
                 acc = zero(TT)
                 for j in 1:w
-                    acc += factor[p0 + (j - 1) * f + i] * t[j]
+                    acc = muladd(factor[p0 + (j - 1) * f + i], t[j], acc)
                 end
                 if DET
                     U[rp + i] -= acc
@@ -287,7 +287,7 @@ end
                 acc = zero(TT)
                 col = p0 + (kk - 1) * f
                 for i in (w + 1):f
-                    acc += factor[col + i] * Y[rowval[rp + i]]
+                    acc = muladd(factor[col + i], Y[rowval[rp + i]], acc)
                 end
                 t[kk] = Y[c0 + kk] - acc
             end
@@ -298,7 +298,7 @@ end
                 acc = zero(TT)
                 cb = ip + (kk - 1) * w
                 for j in 1:w
-                    acc += inv11[cb + j] * t[j]
+                    acc = muladd(inv11[cb + j], t[j], acc)
                 end
                 Y[c0 + _pj(piv, c0, kk, pvv)] = acc
             end
@@ -365,7 +365,7 @@ const INVWG = 128
                     cc = q ÷ IB + 1
                     a = zero(TT)
                     for m in 1:IB
-                        a += Ls[rr + (m - 1) * IB] * Xs[m + (cc - 1) * IB]
+                        a = muladd(Ls[rr + (m - 1) * IB], Xs[m + (cc - 1) * IB], a)
                     end
                     Ts[q + 1] += a
                 end
@@ -385,7 +385,7 @@ const INVWG = 128
                 for k in c:bi
                     acc = k == c ? one(TT) : zero(TT)
                     for m in c:(k - 1)
-                        acc -= Ls[k + (m - 1) * IB] * Bs[cb + m]
+                        acc = muladd(-Ls[k + (m - 1) * IB], Bs[cb + m], acc)
                     end
                     Bs[cb + k] = acc / Ls[k + (k - 1) * IB]
                 end
@@ -401,7 +401,7 @@ const INVWG = 128
                     else
                         a = zero(TT)
                         for m in 1:rr
-                            a += Bs[rr + (m - 1) * IB] * Ts[m + (cc - 1) * IB]
+                            a = muladd(Bs[rr + (m - 1) * IB], Ts[m + (cc - 1) * IB], a)
                         end
                         x = -a
                     end
@@ -504,7 +504,7 @@ end
             for kk in li:WGV:w                      # t = inv(L11) * (Pᵀ y)
                 acc = zero(TT)
                 for j in 1:w
-                    acc += inv11[ip + (j - 1) * w + kk] * Y[c0 + _pj(piv, c0, j, pvv)]
+                    acc = muladd(inv11[ip + (j - 1) * w + kk], Y[c0 + _pj(piv, c0, j, pvv)], acc)
                 end
                 t[kk] = acc
             end
@@ -515,7 +515,7 @@ end
             for i in (w + li):WGV:f
                 acc = zero(TT)
                 for j in 1:w
-                    acc += factor[p0 + (j - 1) * f + i] * t[j]
+                    acc = muladd(factor[p0 + (j - 1) * f + i], t[j], acc)
                 end
                 if DET
                     U[rp + i] -= acc
@@ -577,7 +577,7 @@ end
         for kk in li:WGV:w                          # t = inv(L11) * y (pivoted: Pᵀ y, yb read through `piv`)
             acc = zero(TT)
             for j in 1:w
-                acc += inv11[ip + (j - 1) * w + kk] * yb[_pj(piv, c0, j, pvv)]
+                acc = muladd(inv11[ip + (j - 1) * w + kk], yb[_pj(piv, c0, j, pvv)], acc)
             end
             t[kk] = acc
         end
@@ -588,7 +588,7 @@ end
         for i in (w + li):WGV:f                     # L21 update: atomic scatter, or the own buffer (DET)
             acc = zero(TT)
             for j in 1:w
-                acc += factor[p0 + (j - 1) * f + i] * t[j]
+                acc = muladd(factor[p0 + (j - 1) * f + i], t[j], acc)
             end
             if DET
                 U[rp + i] -= acc
@@ -652,7 +652,7 @@ end
                 acc = zero(TT)
                 col = p0 + (kk - 1) * f
                 for i in (w + 1):f
-                    acc += factor[col + i] * Y[Int(rowval[rp + i])]
+                    acc = muladd(factor[col + i], Y[Int(rowval[rp + i])], acc)
                 end
                 t2[kk] = Y[c0 + kk] - acc
             end
@@ -661,7 +661,7 @@ end
                 acc = zero(TT)
                 cb = ip + (kk - 1) * w
                 for j in 1:w
-                    acc += inv11[cb + j] * t2[j]
+                    acc = muladd(inv11[cb + j], t2[j], acc)
                 end
                 Y[c0 + _pj(piv, c0, kk, pvv)] = acc  # pivoted: back to the order before pivoting
             end
@@ -714,7 +714,7 @@ end
                 if kk <= w
                     col = p0 + (kk - 1) * f + i0 - 1
                     for c in lane:BWR:m
-                        acc += factor[col + c] * xb[c]
+                        acc = muladd(factor[col + c], xb[c], acc)
                     end
                 end
                 t2[li] = acc
@@ -739,7 +739,7 @@ end
             acc = zero(TT)
             cb = ip + (kk - 1) * w
             for j in 1:w
-                acc += inv11[cb + j] * t2[j]
+                acc = muladd(inv11[cb + j], t2[j], acc)
             end
             Y[c0 + _pj(piv, c0, kk, pvv)] = acc      # pivoted: back to the order before pivoting
         end
@@ -778,7 +778,7 @@ end
         for kk in li:WGV:w
             acc = zero(TT)
             for j in 1:w
-                acc += inv11[ip + (j - 1) * w + kk] * yb[j]
+                acc = muladd(inv11[ip + (j - 1) * w + kk], yb[j], acc)
             end
             t[kk] = acc
         end
@@ -789,7 +789,7 @@ end
         for i in (w + li):WGV:f
             acc = zero(TT)
             for j in 1:w
-                acc += factor[p0 + (j - 1) * f + i] * t[j]
+                acc = muladd(factor[p0 + (j - 1) * f + i], t[j], acc)
             end
             Y[Int(rowval[rp + i])] -= acc
         end
@@ -819,7 +819,7 @@ end
             acc = zero(TT)
             col = p0 + (kk - 1) * f
             for i in (w + st):NSTRIP:f
-                acc += factor[col + i] * Y[Int(rowval[rp + i])]
+                acc = muladd(factor[col + i], Y[Int(rowval[rp + i])], acc)
             end
             tp[(st - 1) * MW + kk] = acc
         end
@@ -838,7 +838,7 @@ end
             acc = zero(TT)
             cb = ip + (kk2 - 1) * w
             for j in st2b:NSTRIP:w
-                acc += inv11[cb + j] * t2[j]
+                acc = muladd(inv11[cb + j], t2[j], acc)
             end
             tp[(st2b - 1) * MW + kk2] = acc
         end
@@ -1371,8 +1371,8 @@ end
                 a, b = SDS._tri_decode(q, r)
                 i = j + a
                 k = j + b
-                buf[lf + SDS._packed(i, k, f)] -= buf[lf + SDS._packed(i, j, f)] * dk *
-                                                  buf[lf + SDS._packed(k, j, f)]
+                buf[lf + SDS._packed(i, k, f)] = muladd(-buf[lf + SDS._packed(i, j, f)] * dk,
+                                                        buf[lf + SDS._packed(k, j, f)], buf[lf + SDS._packed(i, k, f)])
             end
         end
     end
@@ -1485,8 +1485,8 @@ end
                 ii, jj = SDS._tri_decode(q, m)
                 acc = zero(TT)
                 for k in 1:w
-                    acc += factor[p0 + (k - 1) * f + ii] * real(sh[SDS._packed(k, k, 64)]) *
-                           factor[p0 + (k - 1) * f + jj]
+                    acc = muladd(factor[p0 + (k - 1) * f + ii] * real(sh[SDS._packed(k, k, 64)]),
+                                 factor[p0 + (k - 1) * f + jj], acc)
                 end
                 pcb[c0 + SDS._packed(ii, jj, m) - 1] -= acc
             end
@@ -1547,7 +1547,7 @@ end
             pk = pj + b * (Int32(65) - j % Int32) - b * (b - Int32(1)) ÷ Int32(2)
             x = sh[pj + a]
             LDL && (x *= dk)
-            sh[pk + a - b] -= x * conj(sh[pj + b])
+            sh[pk + a - b] = muladd(-x, conj(sh[pj + b]), sh[pk + a - b])
             q += WG % Int32
         end
     end
@@ -1567,20 +1567,21 @@ end
                 l = factor[q0 + (j - 1) * f]
                 LDL && (l *= real(sh[SDS._packed(j, j, 64)]))
                 p = SDS._packed(k0 + 1, j, 64)
-                x1 -= l * sh[p]; x2 -= l * sh[p + 1]; x3 -= l * sh[p + 2]; x4 -= l * sh[p + 3]
+                x1 = muladd(-l, sh[p], x1); x2 = muladd(-l, sh[p + 1], x2)
+                x3 = muladd(-l, sh[p + 2], x3); x4 = muladd(-l, sh[p + 3], x4)
             end
             p1 = SDS._packed(k0 + 1, k0 + 1, 64); p2 = SDS._packed(k0 + 2, k0 + 2, 64)
             p3 = SDS._packed(k0 + 3, k0 + 3, 64); p4 = SDS._packed(k0 + 4, k0 + 4, 64)
             d1 = sh[p1]; d2 = sh[p2]; d3 = sh[p3]
             x1 /= d1
             l = LDL ? x1 * real(d1) : x1
-            x2 -= l * sh[p1 + 1]; x3 -= l * sh[p1 + 2]; x4 -= l * sh[p1 + 3]
+            x2 = muladd(-l, sh[p1 + 1], x2); x3 = muladd(-l, sh[p1 + 2], x3); x4 = muladd(-l, sh[p1 + 3], x4)
             x2 /= d2
             l = LDL ? x2 * real(d2) : x2
-            x3 -= l * sh[p2 + 1]; x4 -= l * sh[p2 + 2]
+            x3 = muladd(-l, sh[p2 + 1], x3); x4 = muladd(-l, sh[p2 + 2], x4)
             x3 /= d3
             l = LDL ? x3 * real(d3) : x3
-            x4 -= l * sh[p3 + 1]
+            x4 = muladd(-l, sh[p3 + 1], x4)
             x4 /= sh[p4]
             factor[q] = x1; factor[q + f] = x2; factor[q + 2f] = x3; factor[q + 3f] = x4
             k0 += 4 % typeof(w)
@@ -1590,7 +1591,7 @@ end
             for j in one(w):(k - one(w))
                 l = factor[q0 + (j - 1) * f]
                 LDL && (l *= real(sh[SDS._packed(j, j, 64)]))
-                x -= l * sh[SDS._packed(k, j, 64)]
+                x = muladd(-l, sh[SDS._packed(k, j, 64)], x)
             end
             factor[q0 + (k - 1) * f] = x / sh[SDS._packed(k, k, 64)]
         end
@@ -1932,7 +1933,7 @@ end
                         cc = q ÷ TILE + 1
                         a = zero(TT)
                         for kk in 1:kb
-                            a += sh[rr + (kk - 1) * TILE] * sh[1024 + cc + (kk - 1) * TILE]
+                            a = muladd(sh[rr + (kk - 1) * TILE], sh[1024 + cc + (kk - 1) * TILE], a)
                         end
                         slot == 1 && (acc1 += a); slot == 2 && (acc2 += a)
                         slot == 3 && (acc3 += a); slot == 4 && (acc4 += a)
@@ -2176,7 +2177,7 @@ end
                         cc = q ÷ TILE + 1
                         a = zero(TT)
                         for kk in 1:kbk
-                            a += sh[rr + (kk - 1) * TILE] * sh[1024 + cc + (kk - 1) * TILE]
+                            a = muladd(sh[rr + (kk - 1) * TILE], sh[1024 + cc + (kk - 1) * TILE], a)
                         end
                         slot == 1 && (acc1 += a); slot == 2 && (acc2 += a)
                         slot == 3 && (acc3 += a); slot == 4 && (acc4 += a)
