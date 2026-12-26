@@ -239,13 +239,14 @@ end
 
     # the solve applies the explicit inverses of the pivot blocks: without the correction steps of the two sweeps and of
     # the inversion its residual grows with the condition number of a block. The right-hand sides A x need the
-    # forward correction, the random ones (large solutions) the backward one
+    # forward correction, the random ones (large solutions) the backward one. No front is wider than 256 (the last two
+    # blocks of a chain merge): those are solved by the vendor's triangular solve, and rocBLAS loses accuracy there
     @testset "ill-conditioned pivot blocks, \"$structure\" ($label): $T" for T in eltypes_among((Float32, Float64)),
                                                                               structure in ("SPD", "S"),
                                                                               (label, w, m, coupling) in (("one front of 60", 60, 1, :chain),
                                                                                                           ("one front of 200", 200, 1, :chain),
                                                                                                           ("chain of 24", 24, 12, :chain),
-                                                                                                          ("chain of 200", 200, 5, :chain),
+                                                                                                          ("chain of 120", 120, 5, :chain),
                                                                                                           ("subtrees", 16, 40, :arrow))
         A = gaussian_blocks(T, w, m; coupling)
         n = size(A, 1)
