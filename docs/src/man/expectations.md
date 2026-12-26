@@ -76,11 +76,14 @@ timed less.
   pipelines and recovers the accuracy that a replaced pivot costs; the fused
   pipeline has no `ir_tol` early exit and no FGMRES refinement.
 * **`"algo1"` residuals.** The partitioned-inverse solve multiplies by explicit
-  inverses of the diagonal blocks of each front. On ill-conditioned blocks its
-  residual is larger than that of the level sweeps: 1.1–3.3× on the condensed
-  KKT systems, 35–38× on bcsstk38. Iterative refinement removes the
-  difference; whether one step is enough everywhere has not been measured, so
-  `"algo1"` is not the default.
+  inverses of the diagonal blocks of each front and corrects both sweeps once
+  per front, which keeps its backward error at rounding level on
+  ill-conditioned blocks. The fronts wider than 256 use the vendor's triangular
+  solve; that of rocBLAS is inaccurate on ill-conditioned blocks (error 1900
+  `eps` for a 400 × 400 factor on which the CPU has 1 `eps`), for every
+  `solve_alg`. On bcsstk38 its residual is 0.8–6.5× that of the
+  level sweeps, at most 7e-16 relative to `b` for `b = A x` with `x` random in
+  [0, 1]. `"algo1"` is not the default.
 * **LU** without matching fails on hard unsymmetric matrices (rajat21, TSOPF)
   in both solvers; use `matching_alg`.
 

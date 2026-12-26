@@ -136,6 +136,55 @@ fused_indefinite_generators(::Type{T}) where {T} = (
     ("kkt_matrix 300+150, indefinite H", () -> kkt_matrix(T, 300, 150, 1.0; hessian = :indefinite)),
 )
 
+# whether the fused plan dispatches every role behind the roles it waits for (a waiting role holds its workgroup
+# slot, so the spin loops may never end otherwise): in each front the extend-adds, then the panel, its TRSMs and its
+# tiles (per 64-column panel of a wide front, the signal last), each extend-add behind all roles of the
+# children in its list, and each front's panel behind all roles of its children
+function topological_dispatch(F)
+    SF = SDS.Fused
+    fp = F.fp
+    role, ra, rb, rc = Array(fp.role), Array(fp.ra), Array(fp.rb), Array(fp.rc)
+    parent = Array(F.inner.symbolic.snparent)
+    first_panel = Dict{Int, Int}()
+    pl_c = Array(fp.pl_c)
+    last_role = Dict{Int, Int}()
+    stage = Dict{Int, Tuple{Int, Int}}()                       # front => (64-column panel, stage) reached
+    ok = true
+    for i in eachindex(role)
+        v, r = Int(ra[i]), role[i]
+        key = r == SF.ROLE_EA ? (0, 0) : r in (SF.ROLE_PANEL_B, SF.ROLE_PANEL_C) ? (1, 1) :
+              r == SF.ROLE_TRSM ? (1, 2) : r == SF.ROLE_TILE ? (1, 3) : r == SF.ROLE_WPANEL ? (Int(rb[i]), 1) :
+              r == SF.ROLE_WTRSM ? (Int(rc[i]), 2) : r == SF.ROLE_WTILE ? (Int(rc[i]) ÷ 1024, 3) : (typemax(Int), 0)
+        ok &= key >= get(stage, v, (0, 0))
+        stage[v] = key
+        r == SF.ROLE_EA || get!(first_panel, v, i)
+        last_role[v] = i
+    end
+    for (c, i) in last_role
+        p = Int(parent[c])
+        haskey(first_panel, p) && (ok &= i < first_panel[p])
+    end
+    for i in eachindex(role)
+        role[i] == SF.ROLE_EA && (ok &= all(c -> get(last_role, Int(c), 0) < i, view(pl_c, rb[i]:(rb[i] + rc[i] - 1))))
+    end
+    return ok
+end
+
+# the defaults of the NVIDIA parts key on the resident threads per multiprocessor
+struct ThreadsBackend <: KernelAbstractions.Backend
+    threads::Int
+end
+SDS.max_threads_per_multiprocessor(b::ThreadsBackend) = b.threads
+
+RUN_SHARED && @testset "default_tuning by threads per multiprocessor" begin
+    for (threads, host_min) in ((2048, 256), (1536, 512))
+        t = SDS.Fused.default_tuning(ThreadsBackend(threads))
+        @test t.wides === :merged
+        @test (t.workgroup, t.solve_workgroup, t.wide_host_min) == (256, 256, host_min)
+        @test t.subtree_budgets == [16384]
+    end
+end
+
 RUN_SHARED && any(b -> b isa CPU, BACKENDS) && @testset "CPU backend: NotSupportedError" begin
     A = laplacian2d(Float64, 8, 8)
     for structure in ("SPD", "S")
@@ -186,6 +235,35 @@ end
         @test getparam(F, "info") == 0
         @test_throws InvalidValueError update!(F, fused_matrix(backend, laplacian2d(T, 3, 3)))
         @test occursin("FusedSolver{$T, Int32}", sprint(show, F))
+    end
+
+    # the solve applies the explicit inverses of the pivot blocks: without the correction steps of the two sweeps and of
+    # the inversion its residual grows with the condition number of a block. The right-hand sides A x need the
+    # forward correction, the random ones (large solutions) the backward one. No front is wider than 256 (the last two
+    # blocks of a chain merge): those are solved by the vendor's triangular solve, and rocBLAS loses accuracy there
+    @testset "ill-conditioned pivot blocks, \"$structure\" ($label): $T" for T in eltypes_among((Float32, Float64)),
+                                                                              structure in ("SPD", "S"),
+                                                                              (label, w, m, coupling) in (("one front of 60", 60, 1, :chain),
+                                                                                                          ("one front of 200", 200, 1, :chain),
+                                                                                                          ("chain of 24", 24, 12, :chain),
+                                                                                                          ("chain of 120", 120, 5, :chain),
+                                                                                                          ("subtrees", 16, 40, :arrow))
+        A = gaussian_blocks(T, w, m; coupling)
+        n = size(A, 1)
+        # the diagonal blocks as regime-A subtrees, without the flop limit of a small matrix; with the split launch
+        tuning = label == "subtrees" ? SDS.Fused.SDSTuning(; wides = :merged, subtree_parallelism = 0, solve_workgroup = 128) :
+                 SDS.Fused.default_tuning(backend)
+        F = FusedSolver(fused_matrix(backend, A), structure, 'L'; tuning)
+        setparam!(F, "user_perm", collect(Int32, 1:n))
+        analyze!(F)
+        label == "subtrees" && @test length(F.inner.symbolic.subtree_ptr) > 1
+        factorize!(F)
+        @test getparam(F, "info") == 0
+        A64 = SparseMatrixCSC{Float64, Int}(A)
+        Random.seed!(666)
+        for b in (T.(A64 * ones(n)), T.(A64 * randn(n)), rand(T, n))
+            @test backward_error(A64, to_host(F \ to_device(backend, b)), b) <= 4 * eps(T)
+        end
     end
 
     @testset "\"SPD\", Int64 indices: $T" for T in eltypes_among((Float32, Float64))
@@ -920,6 +998,7 @@ end
         roles = Array(F.fp.role)
         @test count(==(SDS.Fused.ROLE_EA), roles) > 0          # the ordered extend-add is exercised
         @test count(==(SDS.Fused.ROLE_WTILE), roles) > 0       # and the ordered wide-front tiles
+        @test topological_dispatch(F)                          # no role is dispatched before one it waits for
         factorize!(F)
         @test getparam(F, "info") == 0
         b = rand(T, n)

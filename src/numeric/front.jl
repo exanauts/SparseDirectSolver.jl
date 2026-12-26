@@ -72,7 +72,7 @@ end
                 a, b = _tri_decode(q, r)
                 i = j + a
                 k = j + b
-                L11[_packed(i, k, W)] -= L11[_packed(i, j, W)] * conj(L11[_packed(k, j, W)])
+                L11[_packed(i, k, W)] = muladd(-L11[_packed(i, j, W)], conj(L11[_packed(k, j, W)]), L11[_packed(i, k, W)])
             end
         end
     end
@@ -96,7 +96,7 @@ end
                 for k in 1:w
                     x = factor[p0 + (k - 1) * f + i - 1]
                     for j in 1:(k - 1)
-                        x -= factor[p0 + (j - 1) * f + i - 1] * conj(L11[_packed(k, j, W)])
+                        x = muladd(-factor[p0 + (j - 1) * f + i - 1], conj(L11[_packed(k, j, W)]), x)
                     end
                     factor[p0 + (k - 1) * f + i - 1] = x / real(L11[_packed(k, k, W)])
                 end
@@ -124,7 +124,7 @@ end
                 if ii >= jj
                     acc = zero(T)
                     for k in 1:w
-                        acc += factor[p0 + (k - 1) * f + ii] * conj(factor[p0 + (k - 1) * f + jj])
+                        acc = muladd(factor[p0 + (k - 1) * f + ii], conj(factor[p0 + (k - 1) * f + jj]), acc)
                     end
                     d = c0 + _packed(ii, jj, m) - 1
                     stack[d] = ii == jj ? T(real(stack[d]) - real(acc)) : stack[d] - acc
